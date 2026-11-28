@@ -1037,8 +1037,9 @@ register_tool(ToolDefinition(
     name="get_script_run",
     description=(
         "Fetch one script execution's status: status, exit_code, started_at, "
-        "completed_at, duration. Use it to poll a chat-initiated script run "
-        "to completion or to inspect a past run. Read-only."
+        "completed_at, duration. Use it to check a chat-initiated script run "
+        "(once per turn — if it's still running, say so; don't loop) or to "
+        "inspect a past run. Read-only."
     ),
     parameters_schema={
         "type": "object",
@@ -1098,17 +1099,16 @@ register_tool(ToolDefinition(
 register_tool(ToolDefinition(
     name="preview_workflow_run",
     description=(
-        "Preview what running a workflow WOULD do — WITHOUT running it. This "
-        "is the MANDATORY first step before run_workflow: call it, show the "
-        "user the summary, and WAIT for their explicit confirmation (never "
-        "preview and run in the same turn). Returns name, node_count, targets "
-        "(per script node: label, script type/id, whether a server is bound), "
+        "Preview what running a workflow WOULD do, with no side effects. "
+        "MANDATORY before run_workflow: show the user the summary and WAIT "
+        "for explicit confirmation in a later message (never preview and run "
+        "in the same turn). Returns name, node_count, targets (per script "
+        "node: label, script type/id, whether a server is bound), "
         "inputs_preview (your proposed inputs, password params masked), "
         "needs_params (every configured param: id/name/type/has_default/"
-        "is_secret/source), and ready/blocking. A workflow with run-time "
-        "params (incl. passwords) is now ready — run_workflow routes it "
-        "through a secure confirmation form. No side effects. You can NOT "
-        "pass password values."
+        "is_secret/source), and ready/blocking. Run-time params (incl. "
+        "passwords) don't block — run_workflow collects them through a "
+        "secure confirmation form. Never pass password values."
     ),
     parameters_schema={
         "type": "object",
@@ -1138,18 +1138,17 @@ register_tool(ToolDefinition(
 register_tool(ToolDefinition(
     name="run_workflow",
     description=(
-        "Run a workflow NOW (whole-workflow execution on the autobot path). "
-        "Only call this AFTER preview_workflow_run returned ready=true and the "
-        "user explicitly confirmed in a LATER turn — never preview and run in "
-        "the same turn. For a no-param workflow this enqueues immediately and "
-        "returns {run_id, kind:'workflow', status:'queued', watch_url} — the "
-        "client mounts a live run panel. For a workflow WITH run-time params "
-        "it returns {status:'awaiting_secret', run_intent_id, needs_params, "
-        "name} instead of running: the user fills a secure form anchored at "
-        "the message box and the run proceeds via the intent. You CANNOT pass "
-        "password/secret values — any such key is dropped; the user supplies "
-        "them in that form, never through you. Counts against the user's "
-        "daily execution limit."
+        "Run a whole workflow now. Only AFTER preview_workflow_run returned "
+        "ready=true AND the user explicitly confirmed in a LATER message — "
+        "never preview and run in the same turn. No run-time params → starts "
+        "immediately and returns {run_id, kind:'workflow', status:'queued', "
+        "watch_url}; the client opens a live run panel. With run-time params "
+        "→ returns {status:'awaiting_secret', run_intent_id, needs_params, "
+        "name} WITHOUT running: the user fills a secure form above the "
+        "message box and the run starts on submit — you do nothing further "
+        "to start it. Never pass password/secret values (any such key is "
+        "dropped); the user enters them in that form, never through you. "
+        "Counts against the user's daily execution limit."
     ),
     parameters_schema={
         "type": "object",
@@ -1187,16 +1186,15 @@ register_tool(ToolDefinition(
 register_tool(ToolDefinition(
     name="run_script",
     description=(
-        "Run a single script NOW on a target server (fire-and-forget). You "
-        "MUST supply the script id plus the vault, server, and credential "
-        "UUIDs — call list_vault_resources first to resolve them; never "
-        "invent ids. There is NO live log stream for script runs: poll "
-        "get_script_run with the returned run_id for status, then "
-        "read_run_logs(kind='script') for output. Returns {run_id, "
-        "kind:'script', status, watch_url, script_name, server_id, "
-        "inputs_preview}. Do NOT put secrets in inputs — secret-looking "
-        "values are masked in the preview and logs. Counts against the "
-        "user's daily execution limit."
+        "Run one script now on a target server (fire-and-forget). Needs the "
+        "script id (list_scripts) plus the vault, server and credential "
+        "UUIDs (list_vault_resources) — resolve all four first; never invent "
+        "ids. No live log stream: check get_script_run once for status (if "
+        "still running, say so — don't loop), then read_run_logs("
+        "kind='script') for output. Returns {run_id, kind:'script', status, "
+        "watch_url, script_name, server_id, inputs_preview}. Don't put "
+        "secrets in inputs; secret-looking values are masked in the preview "
+        "and logs. Counts against the user's daily execution limit."
     ),
     parameters_schema={
         "type": "object",
@@ -1237,15 +1235,14 @@ register_tool(ToolDefinition(
 register_tool(ToolDefinition(
     name="rerun_workflow",
     description=(
-        "Re-run a prior workflow run as a fresh, whole-workflow run (there is "
-        "NO resume-from-failed-node). Use this to close the investigate→fix→"
-        "rerun loop: after you've diagnosed a failure and the user approved a "
-        "fix (e.g. update_script/update_workflow), call this with the FAILED "
-        "run's id to try again. Pass `inputs` only to override the prior run's "
-        "inputs; omit it to reuse them. You cannot supply password values. "
-        "Returns {run_id, kind:'workflow', status:'queued', watch_url} for the "
-        "NEW run. Counts against the user's daily execution limit. Propose ONE "
-        "fix and rerun ONCE, then ask the user before iterating again."
+        "Re-run a prior workflow run as a NEW whole-workflow run (no resume "
+        "from the failed node). Closes the investigate→fix→rerun loop: after "
+        "the user approved a fix (update_script/update_workflow), pass the "
+        "FAILED run's id. `inputs` overrides the prior run's inputs; omit it "
+        "to reuse them. Can't carry password values. Returns {run_id, "
+        "kind:'workflow', status:'queued', watch_url} for the new run. "
+        "Counts against the user's daily execution limit. Propose ONE fix "
+        "and rerun ONCE, then ask the user before iterating again."
     ),
     parameters_schema={
         "type": "object",

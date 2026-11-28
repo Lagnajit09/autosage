@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from conversation.compaction import placeholder_error
 from conversation.persistence import DjangoUnavailable, get_django_client
 from llm.tools import ToolDefinition, register_tool
 
@@ -114,6 +115,9 @@ async def _handler_create_script(args: dict[str, Any], jwt: str) -> dict[str, An
         }
     if not content.strip():
         return {"error": "Script content must not be empty."}
+    trimmed = placeholder_error(args, ("content",), "read_script")
+    if trimmed:
+        return {"error": trimmed}
     client = get_django_client()
     try:
         s, body = await client.request(
@@ -137,6 +141,10 @@ async def _handler_update_script(args: dict[str, Any], jwt: str) -> dict[str, An
         return {"error": str(e)}
     if not content.strip():
         return {"error": "Script content must not be empty."}
+    # A placeholder here would silently overwrite the real script.
+    trimmed = placeholder_error(args, ("content",), "read_script")
+    if trimmed:
+        return {"error": trimmed}
     client = get_django_client()
     try:
         s, body = await client.request(
@@ -239,9 +247,10 @@ register_tool(ToolDefinition(
 register_tool(ToolDefinition(
     name="update_script",
     description=(
-        "Replace an existing script's content. Increments the version. "
-        "Returns the new version number. Use `read_script` first if you "
-        "need to base the update on the current content."
+        "Replace an existing script's content with the full new source. "
+        "Increments the version and returns the new version number. Call "
+        "`read_script` first when editing, so the update starts from the "
+        "current content."
     ),
     parameters_schema={
         "type": "object",

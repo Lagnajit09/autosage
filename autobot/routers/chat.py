@@ -28,6 +28,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from auth import AuthContext, require_auth
 from conversation.cache import get_cache
+from conversation.compaction import compact_old_tool_calls
 from conversation.persistence import DjangoUnavailable, get_django_client
 from conversation.quota import get_admin_daily_limit
 from conversation.summarizer import (
@@ -348,6 +349,18 @@ def _log_turn_end(
     )
 
 
+def _compact_history(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """In-context history shaping shared by both chat paths.
+
+    Digest oversized tool results, then outline old write-tool arguments.
+    `history` must be chronological. Neither step changes what's stored.
+    """
+    history = precompact_tool_results(history)
+    return compact_old_tool_calls(
+        history, get_settings().AUTOBOT_FULL_TOOL_TURNS,
+    )
+
+
 def _build_llm_messages(
     thread: dict[str, Any],
     history: list[dict[str, Any]],
@@ -525,7 +538,13 @@ async def post_message(
                 method="GET",
                 path=f"/api/autobot/threads/{thread_id}/messages/",
                 jwt=auth.raw_jwt,
-                params={"page": "1", "page_size": str(_HISTORY_PAGE_SIZE)},
+                # Newest N, reversed below — the default ascending order
+                # returned the thread's OLDEST messages once it passed N.
+                params={
+                    "page": "1",
+                    "page_size": str(_HISTORY_PAGE_SIZE),
+                    "ordering": "-created_at",
+                },
             ),
             client.request(
                 method="GET",
@@ -546,10 +565,10 @@ async def post_message(
 
     thread = (thread_env or {}).get("data") or {}
     history_data = (hist_env or {}).get("data") or {}
-    history_list = (
+    history_list = list(reversed(
         history_data.get("messages", [])
         if isinstance(history_data, dict) else []
-    )
+    ))
     user_settings = (
         (settings_env or {}).get("data") or {}
         if settings_status == 200 else {}
@@ -589,6 +608,8 @@ async def post_message(
             status_code=status.HTTP_403_FORBIDDEN,
         )
 
+    # Same history shaping as the streaming path (minus summarization).
+    history_list = _compact_history(history_list)
     llm_messages = _build_llm_messages(
         thread, history_list, content, mode=mode, panel=panel,
     )
@@ -821,8 +842,8 @@ async def post_message_stream(
                 )
 
         # Context-window management: load summary → drop messages it
-        # covers → precompact tool results → maybe summarize older
-        # portion if still over budget.
+        # covers → precompact tool results → outline old write-tool
+        # arguments → maybe summarize older portion if still over budget.
         existing_summary = await load_latest_summary(thread_id, auth_handle.raw_jwt)
         existing_summary_text = (
             (existing_summary or {}).get("summary_text") or ""
@@ -843,7 +864,7 @@ async def post_message_stream(
                 if seen_cutoff:
                     history_list = kept
 
-        history_list = precompact_tool_results(history_list)
+        history_list = _compact_history(history_list)
 
         # Build a tentative messages list to measure tokens.
         tentative = _build_llm_messages(

@@ -167,6 +167,10 @@ class AutobotSettings(BaseSettings):
     AUTOBOT_CTX_TTL_SECONDS: int = 7200
     AUTOBOT_CONTEXT_TARGET_RATIO: float = 0.6
     AUTOBOT_KEEP_LAST_N: int = 8
+    # Finished turns whose write-tool arguments (workflow nodes/edges, script
+    # source) stay verbatim in history; older ones get an outline placeholder
+    # (conversation/compaction.py). Results are untouched by this.
+    AUTOBOT_FULL_TOOL_TURNS: int = 2
 
     # Dynamic context (send a turn only the prompt sections it needs).
     #   off    — full prompt, no selection work.

@@ -142,31 +142,73 @@ def precompact_tool_results(
     return out
 
 
+# What a digest keeps: short top-level scalars (ids, names, statuses, exit
+# codes, error messages) — the facts later turns refer back to. A digest that
+# only listed key names lost e.g. the id of a workflow the model had just
+# created.
+_DIGEST_MAX_SCALARS = 12
+_DIGEST_MAX_SCALAR_CHARS = 200
+_DIGEST_NESTED_KEYS = ("id", "name", "status")
+_DIGEST_FOOTER = "call the tool again if you need the full data"
+
+
+def _digest_scalar(value: Any) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return json.dumps(value)
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        text = " ".join(value.split())
+        if len(text) > _DIGEST_MAX_SCALAR_CHARS:
+            # Head + tail: a log tail's real error is usually at the END.
+            head = _DIGEST_MAX_SCALAR_CHARS // 3
+            tail = _DIGEST_MAX_SCALAR_CHARS - head - 1
+            text = text[:head] + "…" + text[-tail:]
+        return json.dumps(text, ensure_ascii=False)
+    return None
+
+
 def _tool_result_digest(content: str) -> str:
     try:
         parsed = json.loads(content)
     except json.JSONDecodeError:
         return (
             f"[tool result compacted: {len(content)} chars of non-JSON "
-            "content; full data in Postgres]"
+            f"content; {_DIGEST_FOOTER}]"
         )
     if not isinstance(parsed, dict):
         return (
             f"[tool result compacted: non-object JSON of {len(content)} "
-            "chars; full data in Postgres]"
+            f"chars; {_DIGEST_FOOTER}]"
         )
     if "error" in parsed:
         return f"[tool error: {parsed['error']}]"
-    # Common shape: {"<resource>": [item, item, ...]}
-    list_keys = [k for k, v in parsed.items() if isinstance(v, list)]
-    if list_keys:
-        counts = ", ".join(f"{len(parsed[k])} {k}" for k in list_keys)
-        return f"[tool result compacted: {counts}; full data in Postgres]"
-    keys = list(parsed.keys())[:6]
-    return (
-        f"[tool result compacted: object with keys "
-        f"{', '.join(keys)}; full data in Postgres]"
-    )
+
+    kept: list[str] = []
+    counts: list[str] = []
+    for key, value in parsed.items():
+        if isinstance(value, list):
+            counts.append(f"{len(value)} {key}")
+        elif isinstance(value, dict):
+            # One level down for wrapper objects ({"run": {...}}).
+            for sub in _DIGEST_NESTED_KEYS:
+                rendered = _digest_scalar(value.get(sub)) if sub in value else None
+                if rendered is not None:
+                    kept.append(f"{key}.{sub}={rendered}")
+        elif value is not None:
+            rendered = _digest_scalar(value)
+            if rendered is not None:
+                kept.append(f"{key}={rendered}")
+    kept = kept[:_DIGEST_MAX_SCALARS]
+
+    parts = []
+    if kept:
+        parts.append(", ".join(kept))
+    if counts:
+        parts.append(", ".join(counts))
+    if not parts:
+        parts.append(f"object with keys {', '.join(list(parsed)[:6])}")
+    return f"[tool result compacted: {'; '.join(parts)}; {_DIGEST_FOOTER}]"
 
 
 async def load_latest_summary(

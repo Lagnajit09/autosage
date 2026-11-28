@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from conversation.compaction import placeholder_error
 from conversation.persistence import DjangoUnavailable, get_django_client
 from llm.tools import ToolDefinition, register_tool
 from tools._security import mask_password_params
@@ -137,6 +138,9 @@ async def _handler_read_workflow(args: dict[str, Any], jwt: str) -> dict[str, An
 
 
 async def _handler_create_workflow(args: dict[str, Any], jwt: str) -> dict[str, Any]:
+    trimmed = placeholder_error(args, ("nodes", "edges"), "read_workflow")
+    if trimmed:
+        return {"error": trimmed}
     try:
         name = _require(args, "name", str)
         nodes = _require(args, "nodes", list)
@@ -182,6 +186,9 @@ async def _handler_update_workflow(args: dict[str, Any], jwt: str) -> dict[str, 
         wf_id = _require(args, "id", str)
     except ValueError as e:
         return {"error": str(e)}
+    trimmed = placeholder_error(args, ("nodes", "edges"), "read_workflow")
+    if trimmed:
+        return {"error": trimmed}
 
     # PATCH semantics — only forward fields the LLM explicitly set.
     # `nodes: []` would clear the workflow, so absence ≠ empty array.
@@ -302,8 +309,7 @@ register_tool(ToolDefinition(
                 "description": (
                     "Array of node objects. Each must have `id` (string) "
                     "and `type` ('trigger'|'action'|'decision'). See "
-                    "system prompt sections 3-7 for the full per-type "
-                    "data shape."
+                    "system prompt §3–§8 for the full per-type data shape."
                 ),
                 "items": {"type": "object"},
             },
@@ -327,11 +333,12 @@ register_tool(ToolDefinition(
 register_tool(ToolDefinition(
     name="update_workflow",
     description=(
-        "Partially update an existing workflow. Send only the fields "
-        "you want to change (PATCH semantics). To modify the graph, "
-        "typically call `read_workflow` first, mutate the nodes/edges, "
-        "then pass the full updated arrays here. Sending `nodes: []` "
-        "clears the workflow — only do that if explicitly intended."
+        "Update an existing workflow. Top-level fields are patched — send "
+        "only the ones that change (e.g. just `name`). But `nodes` / "
+        "`edges` REPLACE the stored arrays: to change the graph, call "
+        "`read_workflow` first, mutate, then send the FULL updated arrays "
+        "(a partial array corrupts the DAG). Sending `nodes: []` clears "
+        "the workflow — only do that if explicitly intended."
     ),
     parameters_schema={
         "type": "object",

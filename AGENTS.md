@@ -673,6 +673,8 @@ autobot/
 ├── conversation/
 │   ├── cache.py             # aioredis client on DB /2; admin-quota helpers;
 │   │                        #   incr_exec_quota_for_today / get_exec_quota_for_today
+│   ├── compaction.py        # outline old write-tool args (compact_old_tool_calls);
+│   │                        #   placeholder_error guard used by the write tools
 │   ├── persistence.py       # httpx client wrapping Django /api/autobot/*
 │   └── summarizer.py        # tiktoken counts, pre-compaction, summarization
 ├── llm/
@@ -682,7 +684,9 @@ autobot/
 │   ├── prompts.py           # system prompt; _MODE_ALLOWED_TOOLS / get_mode_allowed_tools;
 │   │                        #   rewritten execution/generation/research prompts + §0b + §12b;
 │   │                        #   CORE_SECTIONS / AUTHORING_SECTIONS (split at `## ` headings)
-│   │                        #   + compose_system_prompt(sections=...)
+│   │                        #   + compose_system_prompt(sections=...); tool lists live only in
+│   │                        #   the tool schemas (§15 = rules + per-mode capabilities, round
+│   │                        #   budget rendered from AUTOBOT_MAX_TOOL_ROUNDS)
 │   └── context.py           # dynamic-context router (select_context, is_small_talk,
 │                            #   context_misses); shadow-only for now
 ├── streaming/
@@ -737,7 +741,7 @@ The `root_path="/api/ai"` setting on the FastAPI app means **internally** these 
 2. POST the user message to Django (`/api/autobot/threads/<id>/messages/`) — this **doubles as the authz check** (`_get_thread_or_404` 404s a thread the caller doesn't own; no separate pre-fetch).
 3. `asyncio.gather(get_thread, get_history)` — parallel. Thread payload carries `system_prompt_override` + optional `llm_config_id`; history page = 20.
 4. Hydrate hot context from Redis (`autobot:thread:<id>:ctx`); on miss, rebuild from the fetched history + latest Summary row.
-5. **Pre-compaction**: `tool` messages > 2 KB → one-line in-context digests (raw stays in Postgres); defers summarization 5–10 turns.
+5. **Pre-compaction**: `tool` messages > 2 KB → one-line in-context digests (raw stays in Postgres) that keep short top-level facts (ids, names, statuses, exit codes, head+tail of long text) and list counts; defers summarization 5–10 turns. Then **tool-call compaction** (`conversation/compaction.py`): in finished turns older than the last `AUTOBOT_FULL_TOOL_TURNS` (2), `create/update_workflow` `nodes`/`edges` and `create/update_script` `content` over 600 chars become a `[trimmed from history: …]` outline (node ids/types/labels/script ids/cron, edge list, or script size) — arguments stay valid JSON, no message is dropped, call↔result pairs stay intact, idempotent. The write tools refuse a placeholder passed back as data (`placeholder_error`), so a copied outline can't overwrite a script or clear a graph; the prompt (§15) tells the model to re-read instead. Both steps live in `chat.py::_compact_history`, shared by the streaming endpoint and the non-streaming `post_message` (which also fetches the newest N messages, like the stream).
 6. Tiktoken count; if `> AUTOBOT_CONTEXT_TARGET_RATIO × context_window`, `conversation/summarizer.py` collapses all-but-last-N into a `system`-role summary, persists a `Summary` row, replaces those in-context.
 7. Resolve LLM (`llm/client.py::resolve_for_thread`) → a list: **BYO** if `UserSettings.default_llm_config_id`/`Thread.llm_config_id` set (`POST .../llm-configs/<id>/reveal/` per request, key never cached); else **admin chain** `[primary, *AUTOBOT_ADMIN_FALLBACKS]` (`is_admin=True` → per-user daily quota).
 8. **Round-1 fallback** on retryable errors (`RateLimitError`/`ServiceUnavailableError`/`Timeout`/`APIConnectionError`); **suppressed** once any `event: token` is written (mid-turn swaps interleave deltas).
