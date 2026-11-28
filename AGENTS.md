@@ -679,8 +679,12 @@ autobot/
 │   ├── client.py            # LiteLLM wrapper; LLMError(retryable); admin chain + BYO resolution
 │   ├── tools.py             # JSON-Schema tool registry + dispatcher (timeout + error normalization);
 │   │                        #   ToolContext{user_sub, tool_call_id} ContextVar
-│   └── prompts.py           # system prompt; _MODE_ALLOWED_TOOLS / get_mode_allowed_tools;
-│                            #   rewritten execution/generation/research prompts + §0b + §12b
+│   ├── prompts.py           # system prompt; _MODE_ALLOWED_TOOLS / get_mode_allowed_tools;
+│   │                        #   rewritten execution/generation/research prompts + §0b + §12b;
+│   │                        #   CORE_SECTIONS / AUTHORING_SECTIONS (split at `## ` headings)
+│   │                        #   + compose_system_prompt(sections=...)
+│   └── context.py           # dynamic-context router (select_context, is_small_talk,
+│                            #   context_misses); shadow-only for now
 ├── streaming/
 │   └── sse.py               # event:/data: SSE frame formatting
 ├── routers/
@@ -740,6 +744,9 @@ The `root_path="/api/ai"` setting on the FastAPI app means **internally** these 
 9. **OpenRouter cascade**: provider `openrouter` + `OPENROUTER_FALLBACK_MODELS` set → `extra_body={"models":[...],"route":"fallback"}` (server-side multi-model in one round-trip).
 10. Stream `event: token`. On `tool_call`: emit `tool_call_start` → dispatch (`llm/tools.py::dispatch`, timeout + error→`{"error":...}`) → emit `tool_result` → append to context → loop. Cap `AUTOBOT_MAX_TOOL_ROUNDS=10`.
 11. Final message: persist via Django (`prompt/completion/total_tokens`, `provider`, `model_name`, `is_byo`), refresh Redis + TTL, emit `done`. After any **write tool**, invalidate `autobot:thread:<id>:ctx`.
+12. **Cost logs**: every turn ends with a `TURN_TOKENS` line (provider counts for the whole turn + a round-1 tiktoken breakdown `system_est`/`tools_est`/`history_est` + `called=` tool names); every summarization logs a `SUMMARY` line (its own LLM cost, which is not persisted yet).
+
+**Dynamic context (Phase 0 — shadow only).** The core prompt and authoring spec are split into named sections derived from their `## ` headings (`llm/prompts.py`; joining all of them reproduces the prompt byte for byte, and an unmapped heading fails at import). `llm/context.py::select_context` is a deterministic router: a **chat** tier for pure small talk (every word in a fixed vocabulary + at least one greeting/thanks/bye word; "ok"/"yes"/"run it" are never small talk, since they can confirm a previewed run) gets only identity/scope/integrity/safety/style and no tools; a **full** tier picks core sections by intent signals (message keywords, panel, tools called in the last 2 user turns) and, in a write-capable turn, the script-only subset of the authoring spec or — when intent is workflow or unclear — all of it. With `AUTOBOT_DYNAMIC_CONTEXT=shadow` the model **still gets the full prompt**; each turn logs a `CTX_SHADOW` line (tier, would-send vs full tokens, sections, signals, `misses` = tools the model called whose section the selection left out). The selection can only narrow the prompt: tool access stays decided by the mode∩panel floor, and `compose_system_prompt` drops authoring from turns that can't write. Shadow failures are logged and ignored. `on` is reserved for Phase 2 and behaves like shadow.
 
 ### 16.6 Tools (v1 + v2)
 

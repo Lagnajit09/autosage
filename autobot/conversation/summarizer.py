@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
@@ -258,12 +259,23 @@ async def persist_summary(
     return summary
 
 
+@dataclass(frozen=True)
+class SummaryResult:
+    """A summary plus what producing it cost (for logs / usage accounting)."""
+    text: str
+    provider: str
+    model_name: str
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+
+
 async def summarize_to_text(
     messages: list[dict[str, Any]],
     resolution: LLMResolution,
     *,
     existing_summary: str = "",
-) -> str:
+) -> SummaryResult:
     """Produce a paragraph summary of `messages` via a non-streaming LLM call.
 
     A non-empty `existing_summary` is merged with the new content so the
@@ -290,7 +302,14 @@ async def summarize_to_text(
     ]
     # Low temperature: avoid creative paraphrasing of UUIDs or counts.
     result = await acomplete(summary_messages, resolution, temperature=0.2)
-    return result["content"]
+    return SummaryResult(
+        text=result["content"],
+        provider=result.get("provider") or resolution.provider,
+        model_name=result.get("model_name") or resolution.model_name,
+        prompt_tokens=int(result.get("prompt_tokens") or 0),
+        completion_tokens=int(result.get("completion_tokens") or 0),
+        total_tokens=int(result.get("total_tokens") or 0),
+    )
 
 
 def _format_messages_for_summary(messages: list[dict[str, Any]]) -> str:

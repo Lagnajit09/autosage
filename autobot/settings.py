@@ -168,6 +168,13 @@ class AutobotSettings(BaseSettings):
     AUTOBOT_CONTEXT_TARGET_RATIO: float = 0.6
     AUTOBOT_KEEP_LAST_N: int = 8
 
+    # Dynamic context (send a turn only the prompt sections it needs).
+    #   off    — full prompt, no selection work.
+    #   shadow — full prompt still sent; the selection it WOULD have sent is
+    #            logged as a CTX_SHADOW line per turn (tokens saved + misses).
+    # "on" is reserved for Phase 2 and behaves like shadow until then.
+    AUTOBOT_DYNAMIC_CONTEXT: str = "off"
+
     # Comma-separated origins permitted to call autobot from the browser.
     # Empty default forces explicit per-environment configuration:
     #   dev:  CORS_ALLOWED_ORIGINS=http://localhost:5173,http://localhost:8080

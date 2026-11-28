@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json as _json
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -45,6 +46,14 @@ from llm.client import (
     astream_complete,
     friendly_llm_message,
     resolve_for_thread,
+)
+from llm.context import (
+    MODE_SHADOW,
+    ContextSelection,
+    build_prompt,
+    context_misses,
+    dynamic_context_mode,
+    select_context,
 )
 from llm.prompts import (
     get_mode_allowed_tools,
@@ -191,6 +200,154 @@ async def _read_message_body(request: Request) -> dict[str, Any]:
     return parsed
 
 
+def _with_summary(system_prompt: str, summary_text: str) -> str:
+    """Append the rolling conversation summary to a system prompt."""
+    if not summary_text:
+        return system_prompt
+    return (
+        f"{system_prompt}\n\n## Earlier conversation summary\n\n"
+        f"{summary_text}\n\n"
+        "Use the summary above as context for the messages that follow. "
+        "Reference any ids or names from the summary exactly as written."
+    )
+
+
+# ── Per-turn token accounting (dynamic context, Phase 0) ────────────────────
+
+@dataclass(frozen=True)
+class _PromptBreakdown:
+    """Where one LLM round's prompt tokens go (tiktoken estimate, round 1)."""
+    system_tokens: int
+    tool_tokens: int
+    history_tokens: int
+
+
+@dataclass(frozen=True)
+class _ContextShadow:
+    """What dynamic context WOULD have sent this turn (shadow mode)."""
+    selection: ContextSelection
+    system_tokens: int
+    tool_tokens: int
+
+
+# Tool-schema token counts, keyed by the advertised name set. The registry is
+# fixed at import, so a set always serialises the same.
+_TOOL_SCHEMA_TOKENS: dict[frozenset[str], int] = {}
+
+
+def _tool_schema_tokens(
+    allowed: frozenset[str] | set[str] | None,
+    schemas: list[dict[str, Any]],
+) -> int:
+    key = frozenset(allowed or ())
+    cached = _TOOL_SCHEMA_TOKENS.get(key)
+    if cached is None:
+        cached = count_tokens(_json.dumps(schemas)) if schemas else 0
+        _TOOL_SCHEMA_TOKENS[key] = cached
+    return cached
+
+
+def _prompt_breakdown(
+    llm_messages: list[dict[str, Any]], tool_tokens: int,
+) -> _PromptBreakdown:
+    system = (llm_messages[0].get("content") or "") if llm_messages else ""
+    return _PromptBreakdown(
+        system_tokens=count_tokens(system),
+        tool_tokens=tool_tokens,
+        history_tokens=count_message_tokens(llm_messages[1:]),
+    )
+
+
+def _shadow_context(
+    content: str,
+    *,
+    mode: str,
+    panel: str,
+    history: list[dict[str, Any]],
+    customizations: str,
+    summary_text: str,
+    tool_tokens: int,
+) -> _ContextShadow | None:
+    """Compute the dynamic-context selection without using it.
+
+    Never affects the turn: any failure is logged and the turn proceeds
+    exactly as it would with the switch off.
+    """
+    if dynamic_context_mode() != MODE_SHADOW:
+        return None
+    try:
+        selection = select_context(
+            content, mode=mode, panel=panel, history=history,
+        )
+        prompt = _with_summary(
+            build_prompt(
+                selection, mode=mode, panel=panel,
+                user_customizations=customizations,
+            ),
+            summary_text,
+        )
+        return _ContextShadow(
+            selection=selection,
+            system_tokens=count_tokens(prompt),
+            tool_tokens=tool_tokens if selection.advertises_tools else 0,
+        )
+    except Exception:
+        logger.exception("Dynamic-context shadow failed; ignoring")
+        return None
+
+
+def _log_turn_end(
+    *,
+    thread_id: str,
+    rounds: int,
+    tools_called: list[str],
+    prompt_tokens: int,
+    completion_tokens: int,
+    total_tokens: int,
+    provider: str,
+    model: str,
+    mode: str,
+    panel: str,
+    breakdown: _PromptBreakdown,
+    shadow: _ContextShadow | None,
+    forced_final: bool = False,
+) -> None:
+    """Grep-friendly per-turn cost lines: TURN_TOKENS (+ CTX_SHADOW).
+
+    Provider token counts cover every round of the turn; the breakdown is the
+    tiktoken estimate for round 1 (each later round resends it plus the
+    tool traffic so far).
+    """
+    called = ",".join(tools_called) or "-"
+    logger.info(
+        "TURN_TOKENS thread=%s rounds=%d tool_calls=%d "
+        "prompt=%d completion=%d total=%d provider=%s model=%s "
+        "mode=%s panel=%s system_est=%d tools_est=%d history_est=%d "
+        "called=%s%s",
+        thread_id, rounds, len(tools_called),
+        prompt_tokens, completion_tokens, total_tokens, provider, model,
+        mode or _DEFAULT_MODE_LABEL, panel or "-",
+        breakdown.system_tokens, breakdown.tool_tokens,
+        breakdown.history_tokens, called,
+        " (forced_final)" if forced_final else "",
+    )
+    if shadow is None:
+        return
+    full = breakdown.system_tokens + breakdown.tool_tokens
+    would_send = shadow.system_tokens + shadow.tool_tokens
+    saved = full - would_send
+    misses = context_misses(shadow.selection, tools_called)
+    logger.info(
+        "CTX_SHADOW thread=%s tier=%s full=%d would_send=%d saved=%d "
+        "saved_pct=%d sections=%s signals=%s misses=%s",
+        thread_id, shadow.selection.tier, full, would_send, saved,
+        round(100 * saved / full) if full else 0,
+        ",".join(shadow.selection.sections) or "-",
+        ",".join(shadow.selection.signals) or "-",
+        ",".join(misses) or "none",
+    )
+
+
 def _build_llm_messages(
     thread: dict[str, Any],
     history: list[dict[str, Any]],
@@ -215,18 +372,14 @@ def _build_llm_messages(
     separate `role: system` entry — avoids provider-specific weirdness
     around multi-system messages.
     """
-    system_prompt = get_system_prompt(
-        user_customizations=thread.get("system_prompt_override") or "",
-        mode=mode,
-        panel=panel,
+    system_prompt = _with_summary(
+        get_system_prompt(
+            user_customizations=thread.get("system_prompt_override") or "",
+            mode=mode,
+            panel=panel,
+        ),
+        summary_text,
     )
-    if summary_text:
-        system_prompt = (
-            f"{system_prompt}\n\n## Earlier conversation summary\n\n"
-            f"{summary_text}\n\n"
-            "Use the summary above as context for the messages that follow. "
-            "Reference any ids or names from the summary exactly as written."
-        )
 
     out: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
@@ -713,7 +866,7 @@ async def post_message_stream(
             recent = history_list[-keep_n:]
             up_to_msg_id = (to_summarize[-1] or {}).get("id")
             try:
-                new_summary_text = await summarize_to_text(
+                summary_result = await summarize_to_text(
                     to_summarize, resolution,
                     existing_summary=existing_summary_text,
                 )
@@ -725,6 +878,7 @@ async def post_message_stream(
                     e,
                 )
             else:
+                new_summary_text = summary_result.text
                 # Persistence failures are non-fatal — we use the new
                 # summary in-memory for THIS turn either way.
                 if up_to_msg_id:
@@ -737,11 +891,21 @@ async def post_message_stream(
                         up_to_message_id=up_to_msg_id,
                         summary_tokens=summary_tokens,
                     )
+                # The summarizer call's own cost isn't persisted anywhere yet
+                # (Phase 3 adds it to the Summary row) — log it so it's at
+                # least visible.
                 logger.info(
-                    "Summarized %d old messages for thread %s (~%d tokens "
-                    "→ ~%d-token summary)",
-                    len(to_summarize), thread_id,
-                    current_tokens, count_tokens(new_summary_text),
+                    "SUMMARY thread=%s messages=%d context_est=%d "
+                    "target=%d window=%d summary_est=%d prompt=%d "
+                    "completion=%d total=%d provider=%s model=%s byo=%s",
+                    thread_id, len(to_summarize), current_tokens,
+                    target_tokens, context_window,
+                    count_tokens(new_summary_text),
+                    summary_result.prompt_tokens,
+                    summary_result.completion_tokens,
+                    summary_result.total_tokens,
+                    summary_result.provider, summary_result.model_name,
+                    not resolution.is_admin,
                 )
                 existing_summary_text = new_summary_text
                 history_list = recent
@@ -763,6 +927,17 @@ async def post_message_stream(
             "mode=%s panel=%s: advertising %d tool(s)",
             mode or _DEFAULT_MODE_LABEL, panel or "-", len(tool_schemas),
         )
+        tool_tokens = _tool_schema_tokens(allowed_tools, tool_schemas)
+        breakdown = _prompt_breakdown(llm_messages, tool_tokens)
+        shadow = _shadow_context(
+            content,
+            mode=mode,
+            panel=panel,
+            history=history_list,
+            customizations=thread.get("system_prompt_override") or "",
+            summary_text=existing_summary_text,
+            tool_tokens=tool_tokens,
+        )
         max_rounds = settings.AUTOBOT_MAX_TOOL_ROUNDS
 
         # Round 1 tries the candidate chain; rounds 2+ stay pinned to
@@ -774,7 +949,7 @@ async def post_message_stream(
         turn_prompt_tokens = 0
         turn_completion_tokens = 0
         turn_total_tokens = 0
-        turn_tool_calls = 0
+        turn_tools_called: list[str] = []
         turn_provider = ""
         turn_model = ""
 
@@ -904,7 +1079,11 @@ async def post_message_stream(
             turn_prompt_tokens += int(final_payload.get("prompt_tokens") or 0)
             turn_completion_tokens += int(final_payload.get("completion_tokens") or 0)
             turn_total_tokens += int(final_payload.get("total_tokens") or 0)
-            turn_tool_calls += len(tool_calls)
+            turn_tools_called.extend(
+                (tc.get("function") or {}).get("name") or "?"
+                for tc in tool_calls
+                if isinstance(tc, dict)
+            )
             turn_provider = final_payload.get("provider") or turn_provider
             turn_model = final_payload.get("model_name") or turn_model
 
@@ -950,12 +1129,19 @@ async def post_message_stream(
                         code=f"assistant_persist_status_{ps}",
                     )
                     return
-                logger.info(
-                    "TURN_TOKENS thread=%s rounds=%d tool_calls=%d "
-                    "prompt=%d completion=%d total=%d provider=%s model=%s",
-                    thread_id, round_num, turn_tool_calls,
-                    turn_prompt_tokens, turn_completion_tokens,
-                    turn_total_tokens, turn_provider, turn_model,
+                _log_turn_end(
+                    thread_id=thread_id,
+                    rounds=round_num,
+                    tools_called=turn_tools_called,
+                    prompt_tokens=turn_prompt_tokens,
+                    completion_tokens=turn_completion_tokens,
+                    total_tokens=turn_total_tokens,
+                    provider=turn_provider,
+                    model=turn_model,
+                    mode=mode,
+                    panel=panel,
+                    breakdown=breakdown,
+                    shadow=shadow,
                 )
                 yield sse_done((persisted_env or {}).get("data") or {})
                 return
@@ -1148,15 +1334,23 @@ async def post_message_stream(
                 code=f"assistant_persist_status_{ps}",
             )
             return
-        logger.info(
-            "TURN_TOKENS thread=%s rounds=%d tool_calls=%d "
-            "prompt=%d completion=%d total=%d provider=%s model=%s "
-            "(forced_final)",
-            thread_id, max_rounds, turn_tool_calls,
-            turn_prompt_tokens + int(forced_payload.get("prompt_tokens") or 0),
-            turn_completion_tokens + int(forced_payload.get("completion_tokens") or 0),
-            turn_total_tokens + int(forced_payload.get("total_tokens") or 0),
-            turn_provider, turn_model,
+        _log_turn_end(
+            thread_id=thread_id,
+            rounds=max_rounds,
+            tools_called=turn_tools_called,
+            prompt_tokens=turn_prompt_tokens
+            + int(forced_payload.get("prompt_tokens") or 0),
+            completion_tokens=turn_completion_tokens
+            + int(forced_payload.get("completion_tokens") or 0),
+            total_tokens=turn_total_tokens
+            + int(forced_payload.get("total_tokens") or 0),
+            provider=turn_provider,
+            model=turn_model,
+            mode=mode,
+            panel=panel,
+            breakdown=breakdown,
+            shadow=shadow,
+            forced_final=True,
         )
         yield sse_done((persisted_env or {}).get("data") or {})
 

@@ -12,9 +12,16 @@ Keep domain facts in sync with:
   • server/execution_engine/tasks.py
   • server/triggers/models.py, server/vault/models.py
   • server/seed/*.json
+
+The core and authoring texts are also exposed as named sections
+(`CORE_SECTIONS`, `AUTHORING_SECTIONS`) split at their `## ` headings; see
+`compose_system_prompt` and llm/context.py.
 """
 
 from __future__ import annotations
+
+import re
+from collections.abc import Iterable
 
 AUTOBOT_CORE_PROMPT = """\
 You are **Autobot**, the AI assistant inside the **Autosage** automation
@@ -814,7 +821,7 @@ def get_panel_allowed_tools(panel: str) -> frozenset[str] | None:
     return _PANEL_ALLOWED_TOOLS.get((panel or "").strip().lower())
 
 
-def _turn_can_write_or_exec(mode: str, panel: str) -> bool:
+def turn_can_write_or_exec(mode: str, panel: str) -> bool:
     """True when this turn's EFFECTIVE toolset can create/modify/run.
 
     The heavy workflow/script authoring reference (`_AUTHORING_SPEC`) is only
@@ -835,6 +842,151 @@ def _turn_can_write_or_exec(mode: str, panel: str) -> bool:
     return bool(effective & (_WRITE_TOOLS | _EXEC_TOOLS))
 
 
+# ── Named sections (dynamic context, Phase 0) ───────────────────────────────
+#
+# The core prompt and the authoring spec are split into named sections at
+# their `## ` headings, so a turn can later be sent only the sections it
+# needs (see llm/context.py). The text above stays the single source: the
+# sections are DERIVED from it, and joining all of them reproduces it byte for
+# byte. Adding a `## ` heading without mapping it here fails at import, so a
+# prompt edit can't silently fall out of the registry.
+
+_HEADING_SPLIT_RE = re.compile(r"(?m)^(?=## )")
+_HEADING_TOKEN_RE = re.compile(r"## (\S+)")
+
+# heading token (first word after "## ") → section id; None = text before the
+# first heading.
+_CORE_HEADINGS: dict[str | None, str] = {
+    None: "identity",
+    "0.": "scope",
+    "0b.": "integrity",
+    "1.": "platform",
+    "3.": "node_types",
+    "10.": "vault",
+    "11.": "runs",
+    "13.": "safety",
+    "14.": "style",
+    "15.": "tools",
+}
+
+_AUTHORING_HEADINGS: dict[str | None, str] = {
+    "Authoring": "authoring_intro",
+    "2.": "workflow_shape",
+    "4.": "triggers",
+    "5.": "script_node",
+    "6.": "email_node",
+    "7.": "decision_node",
+    "8.": "parameters",
+    "9.": "edges",
+    "12.": "script_conventions",
+    "12b.": "gotchas",
+}
+
+
+def _split_sections(
+    text: str, headings: dict[str | None, str],
+) -> dict[str, str]:
+    """Split `text` at `## ` headings into {section_id: text}, in text order."""
+    out: dict[str, str] = {}
+    carry = ""
+    for piece in _HEADING_SPLIT_RE.split(text):
+        if not piece:
+            continue
+        match = _HEADING_TOKEN_RE.match(piece)
+        token = match.group(1) if match else None
+        if token is None and not piece.strip():
+            # Blank lines before the first heading belong to that section.
+            carry += piece
+            continue
+        section_id = headings.get(token)
+        if section_id is None or section_id in out:
+            raise RuntimeError(
+                f"Prompt heading {token!r} is unmapped or duplicated — add it "
+                "to the section map in llm/prompts.py"
+            )
+        out[section_id] = carry + piece
+        carry = ""
+    missing = set(headings.values()) - set(out)
+    if missing:
+        raise RuntimeError(f"Prompt sections missing: {sorted(missing)}")
+    return out
+
+
+CORE_SECTIONS: dict[str, str] = _split_sections(
+    AUTOBOT_CORE_PROMPT, _CORE_HEADINGS,
+)
+AUTHORING_SECTIONS: dict[str, str] = _split_sections(
+    _AUTHORING_SPEC, _AUTHORING_HEADINGS,
+)
+ALL_SECTION_IDS: frozenset[str] = frozenset(CORE_SECTIONS) | frozenset(
+    AUTHORING_SECTIONS,
+)
+
+
+def _join_sections(sections: dict[str, str], wanted: set[str]) -> str:
+    text = "".join(t for sid, t in sections.items() if sid in wanted)
+    # A partial selection may end on a section's blank separator line; the
+    # full text ends with exactly one newline, so normalising keeps it intact.
+    return text.rstrip("\n") + "\n" if text else ""
+
+
+def _resolve_mode(mode: str) -> str:
+    resolved = (mode or "").strip().lower()
+    return resolved if resolved in _MODE_PROMPTS else _DEFAULT_MODE
+
+
+def compose_system_prompt(
+    *,
+    sections: Iterable[str] | None = None,
+    mode: str = "",
+    panel: str = "",
+    user_customizations: str = "",
+    include_mode_layer: bool = True,
+) -> str:
+    """Compose a system prompt from named sections.
+
+    `sections=None` is the full prompt for the turn, identical to
+    `get_system_prompt`. Authoring sections are dropped whenever the turn
+    can't write or execute, whatever the caller asked for — prompt content
+    must never describe a capability the tool floor doesn't grant.
+    `include_mode_layer=False` leaves out the mode and panel layers (used by
+    the small-talk tier, which gets no tools).
+    """
+    resolved_mode = _resolve_mode(mode)
+    can_write = turn_can_write_or_exec(resolved_mode, panel)
+    if sections is None:
+        wanted = set(CORE_SECTIONS)
+        if can_write:
+            wanted |= set(AUTHORING_SECTIONS)
+    else:
+        wanted = set(sections)
+        unknown = wanted - ALL_SECTION_IDS
+        if unknown:
+            raise ValueError(f"Unknown prompt sections: {sorted(unknown)}")
+        if not can_write:
+            wanted -= set(AUTHORING_SECTIONS)
+
+    parts: list[str] = []
+    core = _join_sections(CORE_SECTIONS, wanted)
+    if core:
+        parts.append(core)
+    authoring = _join_sections(AUTHORING_SECTIONS, wanted)
+    if authoring:
+        parts.append(authoring)
+
+    if include_mode_layer:
+        parts.append(_MODE_PROMPTS[resolved_mode])
+        panel_addendum = _PANEL_PROMPTS.get((panel or "").strip().lower())
+        if panel_addendum:
+            parts.append(panel_addendum)
+
+    extra = (user_customizations or "").strip()
+    if extra:
+        parts.append(_wrap_user_customizations(extra))
+
+    return "\n\n".join(parts)
+
+
 def get_system_prompt(
     *,
     user_customizations: str = "",
@@ -847,7 +999,7 @@ def get_system_prompt(
 
     `_AUTHORING_SPEC` (the full workflow/script-JSON construction reference,
     §2/§4–§9/§12/§12b) is appended ONLY when the turn can write or execute
-    (`_turn_can_write_or_exec`); read-only turns omit it. Research keeps a
+    (`turn_can_write_or_exec`); read-only turns omit it. Research keeps a
     compact read-path troubleshooting note in its own mode layer, so
     investigation quality is preserved without the full construction spec.
 
@@ -857,24 +1009,9 @@ def get_system_prompt(
     fenced envelope makes the data/instruction boundary explicit so an
     injected "you are now X" / "ignore previous instructions" is inert.
     """
-    resolved_mode = (mode or "").strip().lower()
-    if resolved_mode not in _MODE_PROMPTS:
-        resolved_mode = _DEFAULT_MODE
-
-    parts = [AUTOBOT_CORE_PROMPT]
-    if _turn_can_write_or_exec(resolved_mode, panel):
-        parts.append(_AUTHORING_SPEC)
-    parts.append(_MODE_PROMPTS[resolved_mode])
-
-    panel_addendum = _PANEL_PROMPTS.get((panel or "").strip().lower())
-    if panel_addendum:
-        parts.append(panel_addendum)
-
-    extra = (user_customizations or "").strip()
-    if extra:
-        parts.append(_wrap_user_customizations(extra))
-
-    return "\n\n".join(parts)
+    return compose_system_prompt(
+        mode=mode, panel=panel, user_customizations=user_customizations,
+    )
 
 
 # Hard cap so a pasted "prompt" can't crowd out the core via sheer length.
