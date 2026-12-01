@@ -247,19 +247,22 @@ def test_covered_tools_are_not_misses():
 
 @pytest.mark.parametrize("raw,expected", [
     ("", "off"), ("off", "off"), ("OFF", "off"), ("shadow", "shadow"),
-    (" Shadow ", "shadow"), ("on", "shadow"), ("banana", "off"),
+    (" Shadow ", "shadow"), ("on", "on"), (" ON ", "on"), ("banana", "off"),
 ])
 def test_switch_values(raw, expected):
     assert ctx._normalize_mode(raw) == expected
 
 
+_FULL_GEN = chat.count_tokens(p.get_system_prompt(mode="generation"))
+
+
 def _shadow(**kw):
     args = dict(
         mode="generation", panel="", history=[], customizations="",
-        summary_text="", tool_tokens=500,
+        summary_text="", full_system_tokens=_FULL_GEN, tool_tokens=500,
     )
     args.update(kw)
-    return chat._shadow_context("hey autobot", **args)
+    return chat._plan_context("hey autobot", **args)
 
 
 def test_shadow_is_skipped_when_off(monkeypatch):
@@ -269,12 +272,14 @@ def test_shadow_is_skipped_when_off(monkeypatch):
 
 def test_shadow_measures_the_chat_tier(monkeypatch):
     monkeypatch.setattr(chat, "dynamic_context_mode", lambda: "shadow")
-    shadow = _shadow()
-    assert shadow is not None
-    assert shadow.selection.tier == ctx.TIER_CHAT
-    assert shadow.tool_tokens == 0
-    full = chat.count_tokens(p.get_system_prompt(mode="generation"))
-    assert 0 < shadow.system_tokens < full / 3
+    plan = _shadow()
+    assert plan is not None
+    assert plan.router.tier == ctx.TIER_CHAT
+    # Shadow never changes what is sent.
+    assert plan.selection is None
+    assert plan.sent_tokens == plan.full_tokens == _FULL_GEN + 500
+    # No tools on small talk, and the prompt is a fraction of the full one.
+    assert 0 < plan.router_tokens < _FULL_GEN / 3
 
 
 def test_shadow_failure_never_breaks_the_turn(monkeypatch):
@@ -298,7 +303,7 @@ def test_turn_log_lines(monkeypatch, caplog):
             thread_id="t1", rounds=2, tools_called=["list_scripts"],
             prompt_tokens=9000, completion_tokens=40, total_tokens=9040,
             provider="p", model="m", mode="generation", panel="",
-            breakdown=breakdown, shadow=shadow,
+            breakdown=breakdown, plan=shadow,
         )
     text = caplog.text
     assert "TURN_TOKENS thread=t1 rounds=2 tool_calls=1" in text

@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import json as _json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -49,11 +49,16 @@ from llm.client import (
     resolve_for_thread,
 )
 from llm.context import (
+    MODE_ON,
     MODE_SHADOW,
+    TIER_CHAT,
     ContextSelection,
     build_prompt,
     context_misses,
     dynamic_context_mode,
+    enabled_narrowings,
+    history_has_tool_traffic,
+    narrow_selection,
     select_context,
 )
 from llm.prompts import (
@@ -224,11 +229,36 @@ class _PromptBreakdown:
 
 
 @dataclass(frozen=True)
-class _ContextShadow:
-    """What dynamic context WOULD have sent this turn (shadow mode)."""
-    selection: ContextSelection
-    system_tokens: int
-    tool_tokens: int
+class _ContextPlan:
+    """Dynamic context for one turn: the router's pick and what is sent.
+
+    `router_tokens` is what the router's pick alone would send (system +
+    tools, round 1): the shadow figure, and in "on" mode what enabling every
+    narrowing would cost. `selection` is the narrowed pick actually sent, or
+    None when the turn gets the full prompt (shadow mode, or no enabled
+    narrowing applies) — then `sent_tokens == full_tokens`.
+    """
+    switch: str
+    router: ContextSelection
+    router_tokens: int
+    full_tokens: int
+    sent_tokens: int
+    selection: ContextSelection | None = None
+    system_prompt: str = ""
+    advertise_tools: bool = True
+
+
+# Returned in place of a write tool's result when the turn started on a
+# narrowed prompt that left out that tool's instructions. Nothing ran; the
+# next round has the full prompt, so the model re-sends a checked call.
+_HELD_BACK_RESULT: dict[str, str] = {
+    "error": (
+        "Not run: this turn started with a shortened system prompt that "
+        "didn't include the instructions for this step. The full "
+        "instructions are loaded now — check the call against them and send "
+        "it again."
+    ),
+}
 
 
 # Tool-schema token counts, keyed by the advertised name set. The registry is
@@ -259,7 +289,7 @@ def _prompt_breakdown(
     )
 
 
-def _shadow_context(
+def _plan_context(
     content: str,
     *,
     mode: str,
@@ -267,34 +297,73 @@ def _shadow_context(
     history: list[dict[str, Any]],
     customizations: str,
     summary_text: str,
+    full_system_tokens: int,
     tool_tokens: int,
-) -> _ContextShadow | None:
-    """Compute the dynamic-context selection without using it.
+) -> _ContextPlan | None:
+    """Pick this turn's prompt sections (`None` = switch off or failure).
 
-    Never affects the turn: any failure is logged and the turn proceeds
-    exactly as it would with the switch off.
+    Any failure is logged and the turn gets the full prompt, exactly as with
+    the switch off — the router can make a turn cheaper, never break it.
     """
-    if dynamic_context_mode() != MODE_SHADOW:
+    switch = dynamic_context_mode()
+    if switch not in (MODE_SHADOW, MODE_ON):
         return None
     try:
-        selection = select_context(
+        router = select_context(
             content, mode=mode, panel=panel, history=history,
         )
-        prompt = _with_summary(
-            build_prompt(
-                selection, mode=mode, panel=panel,
-                user_customizations=customizations,
-            ),
-            summary_text,
+        # A small-talk turn normally gets no tools, but keeps them when the
+        # history it carries holds tool calls (see history_has_tool_traffic).
+        keep_tools = history_has_tool_traffic(history)
+
+        def _compose(selection: ContextSelection) -> tuple[str, bool, int]:
+            prompt = _with_summary(
+                build_prompt(
+                    selection, mode=mode, panel=panel,
+                    user_customizations=customizations,
+                ),
+                summary_text,
+            )
+            with_tools = selection.advertises_tools or keep_tools
+            cost = count_tokens(prompt) + (tool_tokens if with_tools else 0)
+            return prompt, with_tools, cost
+
+        _, _, router_tokens = _compose(router)
+        full_tokens = full_system_tokens + tool_tokens
+        plan = _ContextPlan(
+            switch=switch,
+            router=router,
+            router_tokens=router_tokens,
+            full_tokens=full_tokens,
+            sent_tokens=full_tokens,
         )
-        return _ContextShadow(
-            selection=selection,
-            system_tokens=count_tokens(prompt),
-            tool_tokens=tool_tokens if selection.advertises_tools else 0,
+        if switch != MODE_ON:
+            return plan
+        chosen = narrow_selection(
+            router, enabled=enabled_narrowings(), mode=mode, panel=panel,
+        )
+        if chosen is None:
+            return plan
+        prompt, with_tools, sent_tokens = _compose(chosen)
+        return replace(
+            plan,
+            selection=chosen,
+            system_prompt=prompt,
+            advertise_tools=with_tools,
+            sent_tokens=sent_tokens,
         )
     except Exception:
-        logger.exception("Dynamic-context shadow failed; ignoring")
+        logger.exception("Dynamic-context selection failed; sending full prompt")
         return None
+
+
+def _escalation_misses(
+    plan: _ContextPlan | None, tool_names: list[str],
+) -> tuple[str, ...]:
+    """Why a narrowed turn must switch to the full prompt (empty = it needn't)."""
+    if plan is None or plan.selection is None or not tool_names:
+        return ()
+    return context_misses(plan.selection, tool_names)
 
 
 def _log_turn_end(
@@ -310,14 +379,16 @@ def _log_turn_end(
     mode: str,
     panel: str,
     breakdown: _PromptBreakdown,
-    shadow: _ContextShadow | None,
+    plan: _ContextPlan | None,
+    escalated: tuple[str, ...] = (),
     forced_final: bool = False,
 ) -> None:
-    """Grep-friendly per-turn cost lines: TURN_TOKENS (+ CTX_SHADOW).
+    """Grep-friendly per-turn cost lines: TURN_TOKENS (+ CTX_SHADOW / CTX).
 
     Provider token counts cover every round of the turn; the breakdown is the
-    tiktoken estimate for round 1 (each later round resends it plus the
-    tool traffic so far).
+    tiktoken estimate of what round 1 SENT (each later round resends it plus
+    the tool traffic so far — the full prompt from the round after an
+    escalation).
     """
     called = ",".join(tools_called) or "-"
     logger.info(
@@ -332,20 +403,42 @@ def _log_turn_end(
         breakdown.history_tokens, called,
         " (forced_final)" if forced_final else "",
     )
-    if shadow is None:
+    if plan is None:
         return
-    full = breakdown.system_tokens + breakdown.tool_tokens
-    would_send = shadow.system_tokens + shadow.tool_tokens
-    saved = full - would_send
-    misses = context_misses(shadow.selection, tools_called)
+    full = plan.full_tokens
+    # Misses against the router's own pick: what enabling every narrowing
+    # would have got wrong — the evidence for switching the next one on.
+    router_misses = context_misses(plan.router, tools_called)
+    if plan.switch == MODE_SHADOW:
+        saved = full - plan.router_tokens
+        logger.info(
+            "CTX_SHADOW thread=%s tier=%s full=%d would_send=%d saved=%d "
+            "saved_pct=%d sections=%s signals=%s misses=%s",
+            thread_id, plan.router.tier, full, plan.router_tokens, saved,
+            round(100 * saved / full) if full else 0,
+            ",".join(plan.router.sections) or "-",
+            ",".join(plan.router.signals) or "-",
+            ",".join(router_misses) or "none",
+        )
+        return
+    if plan.selection is None:
+        prompt_kind = "full"
+    elif plan.selection.tier == TIER_CHAT:
+        prompt_kind = "chat"
+    else:
+        prompt_kind = "narrowed"
+    saved = full - plan.sent_tokens
     logger.info(
-        "CTX_SHADOW thread=%s tier=%s full=%d would_send=%d saved=%d "
-        "saved_pct=%d sections=%s signals=%s misses=%s",
-        thread_id, shadow.selection.tier, full, would_send, saved,
+        "CTX thread=%s prompt=%s full=%d sent=%d saved=%d saved_pct=%d "
+        "router_tier=%s router_would_send=%d sections=%s signals=%s "
+        "router_misses=%s escalated=%s",
+        thread_id, prompt_kind, full, plan.sent_tokens, saved,
         round(100 * saved / full) if full else 0,
-        ",".join(shadow.selection.sections) or "-",
-        ",".join(shadow.selection.signals) or "-",
-        ",".join(misses) or "none",
+        plan.router.tier, plan.router_tokens,
+        ",".join(plan.selection.sections) if plan.selection else "all",
+        ",".join(plan.router.signals) or "-",
+        ",".join(router_misses) or "none",
+        ",".join(escalated) or "no",
     )
 
 
@@ -949,16 +1042,31 @@ async def post_message_stream(
             mode or _DEFAULT_MODE_LABEL, panel or "-", len(tool_schemas),
         )
         tool_tokens = _tool_schema_tokens(allowed_tools, tool_schemas)
-        breakdown = _prompt_breakdown(llm_messages, tool_tokens)
-        shadow = _shadow_context(
+        full_system_prompt = llm_messages[0]["content"]
+        plan = _plan_context(
             content,
             mode=mode,
             panel=panel,
             history=history_list,
             customizations=thread.get("system_prompt_override") or "",
             summary_text=existing_summary_text,
+            full_system_tokens=count_tokens(full_system_prompt),
             tool_tokens=tool_tokens,
         )
+        # Dynamic context ("on"): send the narrowed prompt. Tool ACCESS is
+        # untouched — `allowed_tools` still gates dispatch — only the prompt
+        # text (and, for small talk, the advertised list) shrinks.
+        sent_tool_schemas: list[dict[str, Any]] | None = tool_schemas
+        if plan is not None and plan.selection is not None:
+            llm_messages[0] = {"role": "system", "content": plan.system_prompt}
+            if not plan.advertise_tools:
+                sent_tool_schemas = None
+        breakdown = _prompt_breakdown(
+            llm_messages, tool_tokens if sent_tool_schemas else 0,
+        )
+        # Set when the model reaches for something the narrowed prompt left
+        # out; from then on the turn runs on the full prompt.
+        escalated: tuple[str, ...] = ()
         max_rounds = settings.AUTOBOT_MAX_TOOL_ROUNDS
 
         # Round 1 tries the candidate chain; rounds 2+ stay pinned to
@@ -994,7 +1102,7 @@ async def post_message_stream(
                 attempt_final: dict[str, Any] | None = None
                 try:
                     async for kind, payload in astream_complete(
-                        llm_messages, cand, tools=tool_schemas,
+                        llm_messages, cand, tools=sent_tool_schemas,
                     ):
                         if kind == "token":
                             attempt_accumulated += payload
@@ -1162,10 +1270,33 @@ async def post_message_stream(
                     mode=mode,
                     panel=panel,
                     breakdown=breakdown,
-                    shadow=shadow,
+                    plan=plan,
+                    escalated=escalated,
                 )
                 yield sse_done((persisted_env or {}).get("data") or {})
                 return
+
+            # A narrowed prompt left out what these calls need → switch the
+            # rest of the turn to the full prompt. Write tools in THIS round
+            # are held back (planned without their instructions); reads run.
+            hold_writes = False
+            if not escalated:
+                misses = _escalation_misses(plan, [
+                    (tc.get("function") or {}).get("name") or ""
+                    for tc in tool_calls if isinstance(tc, dict)
+                ])
+                if misses:
+                    escalated = misses
+                    hold_writes = True
+                    llm_messages[0] = {
+                        "role": "system", "content": full_system_prompt,
+                    }
+                    sent_tool_schemas = tool_schemas
+                    logger.info(
+                        "Dynamic context escalated to the full prompt: "
+                        "thread=%s round=%d misses=%s",
+                        thread_id, round_num, ",".join(misses),
+                    )
 
             # Model wants tools. Persist the assistant turn so future
             # chat turns see the same history the LLM saw.
@@ -1219,20 +1350,24 @@ async def post_message_stream(
                 fn_args = (tc.get("function") or {}).get("arguments") or ""
 
                 yield sse_tool_call_start(tc_id, fn_name, fn_args)
-                # Re-check the mode∩panel allow-list here so a hallucinated
-                # tool name (not in the advertised set) is refused — the
-                # hard floor against a model calling a tool it was never
-                # offered (e.g. a run tool in research mode).
-                result = await dispatch_tool(
-                    fn_name,
-                    fn_args,
-                    auth_handle.raw_jwt,
-                    allowed_names=allowed_tools,
-                    context=ToolContext(
-                        user_sub=auth_handle.user_sub,
-                        tool_call_id=tc_id,
-                    ),
-                )
+                if hold_writes and fn_name in _WRITE_TOOL_NAMES:
+                    result = dict(_HELD_BACK_RESULT)
+                else:
+                    # Re-check the mode∩panel allow-list here so a
+                    # hallucinated tool name (not in the advertised set) is
+                    # refused — the hard floor against a model calling a
+                    # tool it was never offered (e.g. a run tool in research
+                    # mode).
+                    result = await dispatch_tool(
+                        fn_name,
+                        fn_args,
+                        auth_handle.raw_jwt,
+                        allowed_names=allowed_tools,
+                        context=ToolContext(
+                            user_sub=auth_handle.user_sub,
+                            tool_call_id=tc_id,
+                        ),
+                    )
                 yield sse_tool_result(tc_id, fn_name, result)
 
                 if (
@@ -1370,7 +1505,8 @@ async def post_message_stream(
             mode=mode,
             panel=panel,
             breakdown=breakdown,
-            shadow=shadow,
+            plan=plan,
+            escalated=escalated,
             forced_final=True,
         )
         yield sse_done((persisted_env or {}).get("data") or {})

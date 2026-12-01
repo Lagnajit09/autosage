@@ -176,8 +176,17 @@ class AutobotSettings(BaseSettings):
     #   off    — full prompt, no selection work.
     #   shadow — full prompt still sent; the selection it WOULD have sent is
     #            logged as a CTX_SHADOW line per turn (tokens saved + misses).
-    # "on" is reserved for Phase 2 and behaves like shadow until then.
+    #   on     — the narrowings listed in AUTOBOT_DYNAMIC_TIERS are sent;
+    #            everything else gets the full prompt. One CTX line per turn.
     AUTOBOT_DYNAMIC_CONTEXT: str = "off"
+    # Which narrowings "on" applies (comma-separated), so they roll out one
+    # at a time:
+    #   chat      — pure small talk gets only the hard rules (~900 tokens)
+    #   script    — a script-only build gets the script half of the
+    #               authoring spec
+    #   reference — node-type / vault / run reference sections only when the
+    #               message, panel or recent tools call for them
+    AUTOBOT_DYNAMIC_TIERS: str = "chat"
 
     # Comma-separated origins permitted to call autobot from the browser.
     # Empty default forces explicit per-environment configuration:

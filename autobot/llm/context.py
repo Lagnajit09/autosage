@@ -1,10 +1,15 @@
 """Dynamic context selection: which prompt sections a turn needs.
 
-Phase 0 runs this in SHADOW only (`AUTOBOT_DYNAMIC_CONTEXT=shadow`): the
-selection is computed and logged, but the model still receives the full
-prompt. Comparing the logged selection with the tools the model actually
-called (`context_misses`) shows where the rules would have left something
-out, before any user sees a difference.
+`AUTOBOT_DYNAMIC_CONTEXT`:
+  • shadow — the selection is computed and logged, but the model still
+    receives the full prompt. Comparing the logged selection with the tools
+    the model actually called (`context_misses`) shows where the rules would
+    have left something out, before any user sees a difference.
+  • on — the narrowings enabled in `AUTOBOT_DYNAMIC_TIERS` are sent
+    (`narrow_selection`); anything not enabled is put back, so each kind of
+    narrowing rolls out on its own. routers/chat.py switches a turn back to
+    the full prompt the moment the model reaches for a tool whose section
+    was left out.
 
 Rules are deterministic (no LLM call, no I/O) and conservative: when the
 intent is unclear, a turn that can build gets the whole authoring spec, as
@@ -350,10 +355,77 @@ def context_misses(
     return tuple(misses)
 
 
+# ── Narrowing (what "on" actually sends) ────────────────────────────────────
+
+# Independently switchable narrowings (`AUTOBOT_DYNAMIC_TIERS`).
+NARROW_CHAT = "chat"            # small talk → hard rules only
+NARROW_SCRIPT = "script"        # script-only build → script half of authoring
+NARROW_REFERENCE = "reference"  # node_types / vault / runs only when signalled
+NARROWINGS: frozenset[str] = frozenset({
+    NARROW_CHAT, NARROW_SCRIPT, NARROW_REFERENCE,
+})
+
+_REFERENCE_SECTIONS: frozenset[str] = frozenset({"node_types", "vault", "runs"})
+
+
+def full_sections(mode: str = "", panel: str = "") -> frozenset[str]:
+    """Every section the full prompt carries for this mode/panel."""
+    wanted = set(CORE_SECTIONS)
+    if turn_can_write_or_exec(mode, panel):
+        wanted |= set(AUTHORING_SECTIONS)
+    return frozenset(wanted)
+
+
+def narrow_selection(
+    selection: ContextSelection,
+    *,
+    enabled: frozenset[str],
+    mode: str = "",
+    panel: str = "",
+) -> ContextSelection | None:
+    """The part of the router's pick that `enabled` narrowings allow.
+
+    Whatever a disabled narrowing would have removed is put back. Returns
+    None when the result is the full prompt, so callers send exactly what
+    they send with the switch off (same bytes, same prompt cache).
+    """
+    if selection.tier == TIER_CHAT:
+        return selection if NARROW_CHAT in enabled else None
+
+    full = full_sections(mode, panel)
+    wanted = set(selection.sections)
+    if NARROW_REFERENCE not in enabled:
+        wanted |= _REFERENCE_SECTIONS
+    if NARROW_SCRIPT not in enabled and wanted & set(AUTHORING_SECTIONS):
+        wanted |= set(AUTHORING_SECTIONS)
+    wanted &= full
+    if wanted >= full:
+        return None
+    return ContextSelection(
+        tier=TIER_FULL,
+        sections=_ordered(wanted),
+        include_mode_layer=True,
+        signals=selection.signals,
+    )
+
+
+def history_has_tool_traffic(history: list[dict[str, Any]]) -> bool:
+    """True when the history carries tool calls or tool results.
+
+    Some providers (Anthropic, Bedrock via LiteLLM) reject a request whose
+    messages hold tool calls but that declares no tools, so a small-talk turn
+    keeps the tool list in that case.
+    """
+    return any(
+        m.get("role") == "tool" or _tool_names(m) for m in history
+    )
+
+
 # ── Switch ──────────────────────────────────────────────────────────────────
 
 MODE_OFF = "off"
 MODE_SHADOW = "shadow"
+MODE_ON = "on"
 
 
 @lru_cache(maxsize=8)
@@ -361,21 +433,31 @@ def _normalize_mode(raw: str) -> str:
     value = (raw or "").strip().lower()
     if value in ("", MODE_OFF):
         return MODE_OFF
-    if value == MODE_SHADOW:
-        return MODE_SHADOW
-    if value == "on":
-        # Not built yet (Phase 2). Shadow changes nothing the model sees, so
-        # it's the safe reading of "on" until then.
-        logger.warning(
-            "AUTOBOT_DYNAMIC_CONTEXT=on is not implemented yet; running in "
-            "shadow mode (logs only)"
-        )
-        return MODE_SHADOW
+    if value in (MODE_SHADOW, MODE_ON):
+        return value
     logger.warning(
         "Unknown AUTOBOT_DYNAMIC_CONTEXT=%r; dynamic context is off", raw,
     )
     return MODE_OFF
 
 
+@lru_cache(maxsize=8)
+def _parse_narrowings(raw: str) -> frozenset[str]:
+    names = {
+        part.strip().lower() for part in (raw or "").split(",") if part.strip()
+    }
+    unknown = names - NARROWINGS
+    if unknown:
+        logger.warning(
+            "Unknown AUTOBOT_DYNAMIC_TIERS value(s) %s ignored; known: %s",
+            sorted(unknown), sorted(NARROWINGS),
+        )
+    return frozenset(names & NARROWINGS)
+
+
 def dynamic_context_mode() -> str:
     return _normalize_mode(get_settings().AUTOBOT_DYNAMIC_CONTEXT)
+
+
+def enabled_narrowings() -> frozenset[str]:
+    return _parse_narrowings(get_settings().AUTOBOT_DYNAMIC_TIERS)
