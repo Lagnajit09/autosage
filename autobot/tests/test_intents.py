@@ -226,6 +226,165 @@ def test_stream_intent_miss_escalates_and_holds_the_write(monkeypatch):
     assert s.dispatched == ["create_workflow"]      # only the re-sent call
 
 
+# ── Phase C: the intent's tool list ─────────────────────────────────────────
+
+_READS = p.get_mode_allowed_tools("research")
+
+
+def _tools(intent, message="disk check", *, mode="execution", panel="",
+           history=None):
+    allowed = _allowed(mode, panel)
+    name = ctx.resolve_intent(intent, allowed)
+    assert name, (intent, mode)
+    return ctx.intent_tools(
+        name, message, allowed=allowed, panel=panel, history=history,
+    )
+
+
+def test_intent_tools_are_reads_plus_the_intents_own():
+    assert _tools("script.create") == _READS | {"create_script", "update_script"}
+    assert _tools("script.run") == _READS | {"run_script"}
+    assert _tools("workflow.run") == _READS | {
+        "preview_workflow_run", "run_workflow", "rerun_workflow",
+    }
+    assert _tools("vault.find") == _READS
+
+
+@pytest.mark.parametrize("mode", ["research", "generation", "execution"])
+@pytest.mark.parametrize("panel", ["", "script_editor", "workflow_builder"])
+def test_intent_tools_never_widen_access(mode, panel):
+    allowed = _allowed(mode, panel)
+    for name in ctx.INTENTS:
+        if not ctx.resolve_intent(name, allowed):
+            continue
+        for message in ("x", "create and run it, then fix the workflow"):
+            got = ctx.intent_tools(name, message, allowed=allowed, panel=panel)
+            assert got is None or (got < set(allowed) and _READS & set(allowed) <= got)
+
+
+def test_intent_tools_none_when_nothing_to_trim():
+    # Research has only read tools; a workflow build in generation needs
+    # every write tool.
+    assert _tools("vault.find", mode="research") is None
+    assert _tools("workflow.create", mode="generation") is None
+    assert ctx.intent_tools("nope", "x", allowed=_allowed("execution")) is None
+
+
+def test_message_signal_adds_tools():
+    assert "run_script" in _tools("script.create", "write it and run it")
+    assert "create_workflow" in _tools("script.create", "add it to my workflow")
+    assert {"update_script", "rerun_workflow"} <= _tools(
+        "run.investigate", "why did deploy fail? fix it",
+    )
+    assert "update_script" not in _tools("run.investigate", "why did it fail")
+
+
+def test_sticky_history_signals_do_not_add_tools():
+    # The intent's own stored signals ("build") must not hand writes back.
+    history = [{"role": "user", "content": "x", "intent": "script.create"},
+               {"role": "assistant", "content": "done"}]
+    assert _tools("vault.find", "which servers", history=history) == _READS
+
+
+def test_tools_called_in_history_stay_listed():
+    history = [
+        {"role": "user", "content": "run it"},
+        {"role": "assistant", "content": "",
+         "tool_calls": [_tool_call("c0", "run_script")]},
+        {"role": "tool", "tool_call_id": "c0", "content": "{}"},
+    ]
+    assert "run_script" in _tools("vault.find", "servers", history=history)
+
+
+def test_unlisted_call_is_a_miss(monkeypatch):
+    # Tools only (no narrowed sections), so only the tool list can miss.
+    plan = _plan("script.create", monkeypatch, mode="execution")
+    plan = chat.replace(plan, selection=None, tools=_READS | {"create_script"})
+    allowed = _allowed("execution")
+    assert chat._escalation_misses(plan, ["list_scripts"], allowed_tools=allowed) == ()
+    assert chat._escalation_misses(
+        plan, ["run_script"], allowed_tools=allowed,
+    ) == ("unlisted:run_script",)
+    # A tool the mode doesn't allow at all isn't a miss — dispatch refuses it.
+    assert chat._escalation_misses(
+        plan, ["drop_database"], allowed_tools=allowed,
+    ) == ()
+
+
+def _plan_tools(intent, monkeypatch, *, switch="on", mode="execution"):
+    monkeypatch.setattr(chat, "dynamic_context_mode", lambda: switch)
+    monkeypatch.setattr(chat, "enabled_narrowings", lambda: frozenset())
+    allowed = _allowed(mode)
+    full = p.get_system_prompt(mode=mode)
+    return chat._plan_context(
+        "disk check", mode=mode, panel="", history=[], customizations="",
+        summary_text="", full_system_tokens=chat.count_tokens(full),
+        tool_tokens=3000, intent=ctx.resolve_intent(intent, allowed),
+        allowed_tools=allowed,
+    )
+
+
+def test_plan_narrows_tools_and_counts_them(monkeypatch):
+    plan = _plan_tools("script.create", monkeypatch)
+    assert plan.tools == _READS | {"create_script", "update_script"}
+    assert 'picked "Create script"' in plan.system_prompt
+    # Sent cost uses the real (smaller) schema size, not the 3000 passed in.
+    assert plan.sent_tokens < plan.full_tokens - 3000 + 2000
+
+
+def test_plan_in_shadow_logs_tools_but_sends_all(monkeypatch, caplog):
+    import logging
+    plan = _plan_tools("script.create", monkeypatch, switch="shadow")
+    assert plan.tools is None and plan.router_tools is not None
+    with caplog.at_level(logging.INFO, logger=chat.logger.name):
+        chat._log_turn_end(
+            thread_id="t1", rounds=1, tools_called=[], prompt_tokens=1,
+            completion_tokens=1, total_tokens=2, provider="p", model="m",
+            mode="execution", panel="",
+            breakdown=chat._PromptBreakdown(1, 1, 1), plan=plan,
+        )
+    line = next(r.getMessage() for r in caplog.records
+                if r.getMessage().startswith("CTX_SHADOW"))
+    assert "tools=11/17" in line
+
+
+def test_plan_tools_only_when_every_section_is_needed(monkeypatch):
+    # Sections cover the whole prompt (selection None) — the tool list
+    # still shrinks and the note rides on the full prompt.
+    monkeypatch.setattr(chat, "intent_selection", lambda *a, **k: None)
+    plan = _plan_tools("script.run", monkeypatch)
+    assert plan.selection is None
+    assert plan.tools == _READS | {"run_script"}
+    assert 'picked "Run script"' in plan.tools_note
+
+
+def test_stream_sends_the_intent_tools_and_note(monkeypatch):
+    s = _IntentStream(monkeypatch, enabled=(), rounds=[{"content": "Here."}])
+    s.run("disk check", mode="execution", intent="script.run")
+    assert set(s.calls[0]["tools"]) == _READS | {"run_script"}
+    assert 'picked "Run script"' in s.calls[0]["system"]
+
+
+def test_stream_unlisted_call_escalates_and_holds_it(monkeypatch):
+    s = _IntentStream(monkeypatch, enabled=(), rounds=[
+        {"tool_calls": [_tool_call("c1", "run_script", {"script_id": "s"})]},
+        {"tool_calls": [_tool_call("c2", "run_script", {"script_id": "s"})]},
+        {"content": "Started."},
+    ])
+    s.run("disk check", mode="execution", intent="script.create")
+    assert "run_script" not in s.calls[0]["tools"]
+    # Round 2: full prompt (no note) and every tool of the mode.
+    assert s.calls[1]["system"] == p.get_system_prompt(mode="execution")
+    assert set(s.calls[1]["tools"]) == set(_allowed("execution"))
+    assert s.dispatched == ["run_script"]           # only the re-sent call
+
+
+def test_stream_without_intent_keeps_every_tool(monkeypatch):
+    s = _IntentStream(monkeypatch, enabled=(), rounds=[{"content": "Ok."}])
+    s.run("run my backup script", mode="execution")
+    assert set(s.calls[0]["tools"]) == set(_allowed("execution"))
+
+
 # ── Client mirror ───────────────────────────────────────────────────────────
 
 def test_client_intent_list_matches_the_server():
@@ -243,12 +402,15 @@ def test_client_intent_list_matches_the_server():
     groups = {"BUILD": ("generation", "execution"),
               "READ": ("research", "generation", "execution"),
               "RUN": ("execution",)}
-    client = {
-        m.group(1): groups[m.group(2)]
-        for m in re.finditer(r'id: "([a-z]+\.[a-z]+)".*?modes: (BUILD|READ|RUN)',
-                             text, re.S)
-    }
+    found = list(re.finditer(
+        r'id: "([a-z]+\.[a-z]+)", label: "([^"]+)".*?modes: (BUILD|READ|RUN)',
+        text, re.S,
+    ))
+    client = {m.group(1): groups[m.group(3)] for m in found}
     assert set(client) == set(ctx.INTENTS)
+    # The tool-list note quotes the label the user saw in the menu.
+    for m in found:
+        assert ctx.INTENTS[m.group(1)].label == m.group(2), m.group(1)
     for name, modes in client.items():
         usable = tuple(
             m for m in ("research", "generation", "execution")

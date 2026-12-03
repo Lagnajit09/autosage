@@ -843,6 +843,23 @@ def turn_can_write_or_exec(mode: str, panel: str) -> bool:
     return bool(effective & (_WRITE_TOOLS | _EXEC_TOOLS))
 
 
+def intent_tools_note(label: str) -> str:
+    """Appended to the system prompt when an intent trimmed the tool list.
+
+    Without it the mode text ("you can run workflows…") and the shorter list
+    disagree, and the model may tell the user it can't do something it can
+    do on their next message.
+    """
+    return (
+        "\n\n## This message\n\n"
+        f'The user picked "{label}" for this message, so this turn has the '
+        "read tools plus only the tools that task needs. If they also ask "
+        "for something those tools can't do, do your part and tell them to "
+        "ask for the rest in their next message — every tool of this mode is "
+        "available again then. Never say it can't be done at all."
+    )
+
+
 # ── Named sections (dynamic context, Phase 0) ───────────────────────────────
 #
 # The core prompt and the authoring spec are split into named sections at

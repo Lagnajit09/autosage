@@ -49,6 +49,7 @@ from llm.client import (
     resolve_for_thread,
 )
 from llm.context import (
+    INTENTS,
     MODE_ON,
     MODE_SHADOW,
     TIER_CHAT,
@@ -59,6 +60,7 @@ from llm.context import (
     enabled_narrowings,
     history_has_tool_traffic,
     intent_selection,
+    intent_tools,
     narrow_selection,
     resolve_intent,
     select_context,
@@ -69,6 +71,7 @@ from llm.prompts import (
     get_mode_allowed_tools,
     get_panel_allowed_tools,
     get_system_prompt,
+    intent_tools_note,
 )
 from llm.tools import ToolContext, dispatch_tool, get_tool_schemas
 from settings import get_settings
@@ -250,6 +253,18 @@ class _ContextPlan:
     selection: ContextSelection | None = None
     system_prompt: str = ""
     advertise_tools: bool = True
+    # Intent tool list (`intent_tools`): the router's pick (logged in shadow
+    # too) and what is actually advertised. None = every allowed tool.
+    router_tools: frozenset[str] | None = None
+    tools: frozenset[str] | None = None
+    # Appended to the full prompt when only the tool list is narrowed
+    # (`selection` is None); already inside `system_prompt` otherwise.
+    tools_note: str = ""
+    allowed_count: int = 0
+
+
+def _tools_label(tools: frozenset[str] | None, total: int) -> str:
+    return "all" if tools is None else f"{len(tools)}/{total}"
 
 
 # Returned in place of a write tool's result when the turn started on a
@@ -257,10 +272,10 @@ class _ContextPlan:
 # next round has the full prompt, so the model re-sends a checked call.
 _HELD_BACK_RESULT: dict[str, str] = {
     "error": (
-        "Not run: this turn started with a shortened system prompt that "
-        "didn't include the instructions for this step. The full "
-        "instructions are loaded now — check the call against them and send "
-        "it again."
+        "Not run: this turn started with a shortened system prompt or tool "
+        "list that didn't include this step. The full instructions and "
+        "tools are loaded now — check the call against them and send it "
+        "again."
     ),
 }
 
@@ -304,12 +319,15 @@ def _plan_context(
     full_system_tokens: int,
     tool_tokens: int,
     intent: str = "",
+    allowed_tools: frozenset[str] | set[str] | None = None,
 ) -> _ContextPlan | None:
     """Pick this turn's prompt sections (`None` = switch off or failure).
 
     `intent` is the resolved composer intent ("" = none). It's honoured
     only while the switch is on — "off" stays the kill switch — and it
-    skips the narrowing rollout list.
+    skips the narrowing rollout list. With an intent the advertised tool
+    list shrinks too (`intent_tools`; `allowed_tools` is the turn's
+    mode∩panel floor, which still gates dispatch).
 
     Any failure is logged and the turn gets the full prompt, exactly as with
     the switch off — the router can make a turn cheaper, never break it.
@@ -325,6 +343,20 @@ def _plan_context(
         # history it carries holds tool calls (see history_has_tool_traffic).
         keep_tools = history_has_tool_traffic(history)
 
+        tools: frozenset[str] | None = None
+        if router.intent:
+            tools = intent_tools(
+                router.intent, content, allowed=allowed_tools, panel=panel,
+                history=history,
+            )
+        tool_cost = tool_tokens
+        note = ""
+        if tools is not None:
+            tool_cost = _tool_schema_tokens(
+                tools, get_tool_schemas(allowed_names=tools),
+            )
+            note = intent_tools_note(INTENTS[router.intent].label)
+
         def _compose(selection: ContextSelection) -> tuple[str, bool, int]:
             prompt = _with_summary(
                 build_prompt(
@@ -332,9 +364,9 @@ def _plan_context(
                     user_customizations=customizations,
                 ),
                 summary_text,
-            )
+            ) + note
             with_tools = selection.advertises_tools or keep_tools
-            cost = count_tokens(prompt) + (tool_tokens if with_tools else 0)
+            cost = count_tokens(prompt) + (tool_cost if with_tools else 0)
             return prompt, with_tools, cost
 
         _, _, router_tokens = _compose(router)
@@ -345,6 +377,8 @@ def _plan_context(
             router_tokens=router_tokens,
             full_tokens=full_tokens,
             sent_tokens=full_tokens,
+            router_tools=tools,
+            allowed_count=len(allowed_tools or ()),
         )
         if switch != MODE_ON:
             return plan
@@ -355,7 +389,17 @@ def _plan_context(
                 router, enabled=enabled_narrowings(), mode=mode, panel=panel,
             )
         if chosen is None:
-            return plan
+            if tools is None:
+                return plan
+            # Every section is needed, but the tool list still shrinks.
+            return replace(
+                plan,
+                tools=tools,
+                tools_note=note,
+                sent_tokens=(
+                    full_system_tokens + count_tokens(note) + tool_cost
+                ),
+            )
         prompt, with_tools, sent_tokens = _compose(chosen)
         return replace(
             plan,
@@ -363,6 +407,7 @@ def _plan_context(
             system_prompt=prompt,
             advertise_tools=with_tools,
             sent_tokens=sent_tokens,
+            tools=tools,
         )
     except Exception:
         logger.exception("Dynamic-context selection failed; sending full prompt")
@@ -373,17 +418,32 @@ def _escalation_misses(
     plan: _ContextPlan | None,
     tool_names: list[str],
     node_kinds: frozenset[str] = frozenset(),
+    allowed_tools: frozenset[str] | set[str] | None = None,
 ) -> tuple[str, ...]:
     """Why a narrowed turn must switch to the full prompt (empty = it needn't).
 
     `node_kinds`: email / decision nodes in a workflow the model is writing
-    (or has just read) — their guides may have been left out.
+    (or has just read) — their guides may have been left out. A call to an
+    allowed tool the intent's shorter list didn't include (`unlisted:<name>`)
+    counts too: the model planned it without that tool's schema.
     """
-    if plan is None or plan.selection is None:
+    if plan is None:
         return ()
-    if not tool_names and not node_kinds:
-        return ()
-    return context_misses(plan.selection, tool_names, node_kinds=node_kinds)
+    misses: list[str] = []
+    if plan.selection is not None and (tool_names or node_kinds):
+        misses.extend(
+            context_misses(plan.selection, tool_names, node_kinds=node_kinds)
+        )
+    if plan.tools is not None:
+        misses.extend(
+            f"unlisted:{name}"
+            for name in sorted({
+                n for n in tool_names
+                if n and n not in plan.tools
+                and (allowed_tools is None or n in allowed_tools)
+            })
+        )
+    return tuple(misses)
 
 
 def _log_turn_end(
@@ -444,11 +504,12 @@ def _log_turn_end(
         saved = full - plan.router_tokens
         logger.info(
             "CTX_SHADOW thread=%s tier=%s intent=%s full=%d would_send=%d "
-            "saved=%d saved_pct=%d modules=%s sections=%s signals=%s "
-            "misses=%s",
+            "saved=%d saved_pct=%d tools=%s modules=%s sections=%s "
+            "signals=%s misses=%s",
             thread_id, plan.router.tier, plan.router.intent or "-", full,
             plan.router_tokens, saved,
             round(100 * saved / full) if full else 0,
+            _tools_label(plan.router_tools, plan.allowed_count),
             modules,
             ",".join(plan.router.sections) or "-",
             ",".join(plan.router.signals) or "-",
@@ -464,11 +525,12 @@ def _log_turn_end(
     saved = full - plan.sent_tokens
     logger.info(
         "CTX thread=%s prompt=%s intent=%s full=%d sent=%d saved=%d "
-        "saved_pct=%d router_tier=%s router_would_send=%d modules=%s "
-        "sections=%s signals=%s router_misses=%s escalated=%s",
+        "saved_pct=%d tools=%s router_tier=%s router_would_send=%d "
+        "modules=%s sections=%s signals=%s router_misses=%s escalated=%s",
         thread_id, prompt_kind, plan.router.intent or "-", full,
         plan.sent_tokens, saved,
         round(100 * saved / full) if full else 0,
+        _tools_label(plan.tools, plan.allowed_count),
         plan.router.tier, plan.router_tokens, modules,
         ",".join(plan.selection.sections) if plan.selection else "all",
         ",".join(plan.router.signals) or "-",
@@ -1096,17 +1158,28 @@ async def post_message_stream(
             full_system_tokens=count_tokens(full_system_prompt),
             tool_tokens=tool_tokens,
             intent=intent,
+            allowed_tools=allowed_tools,
         )
         # Dynamic context ("on"): send the narrowed prompt. Tool ACCESS is
         # untouched — `allowed_tools` still gates dispatch — only the prompt
-        # text (and, for small talk, the advertised list) shrinks.
+        # text and the ADVERTISED list (small talk: none; an intent: the
+        # read tools + what it needs) shrink.
         sent_tool_schemas: list[dict[str, Any]] | None = tool_schemas
+        sent_tool_tokens = tool_tokens
         if plan is not None and plan.selection is not None:
             llm_messages[0] = {"role": "system", "content": plan.system_prompt}
             if not plan.advertise_tools:
                 sent_tool_schemas = None
+        elif plan is not None and plan.tools_note:
+            llm_messages[0] = {
+                "role": "system",
+                "content": full_system_prompt + plan.tools_note,
+            }
+        if plan is not None and plan.tools is not None and sent_tool_schemas:
+            sent_tool_schemas = get_tool_schemas(allowed_names=plan.tools)
+            sent_tool_tokens = _tool_schema_tokens(plan.tools, sent_tool_schemas)
         breakdown = _prompt_breakdown(
-            llm_messages, tool_tokens if sent_tool_schemas else 0,
+            llm_messages, sent_tool_tokens if sent_tool_schemas else 0,
         )
         # Set when the model reaches for something the narrowed prompt left
         # out; from then on the turn runs on the full prompt.
@@ -1344,7 +1417,7 @@ async def post_message_stream(
                 misses = _escalation_misses(plan, [
                     (tc.get("function") or {}).get("name") or ""
                     for tc in tool_calls if isinstance(tc, dict)
-                ], node_kinds=write_kinds)
+                ], node_kinds=write_kinds, allowed_tools=allowed_tools)
                 if misses:
                     escalated = misses
                     hold_writes = True

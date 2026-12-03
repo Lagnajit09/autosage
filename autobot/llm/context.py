@@ -45,6 +45,7 @@ from llm.prompts import (
     CORE_SECTIONS,
     MODE_SECTIONS,
     compose_system_prompt,
+    get_mode_allowed_tools,
     resolve_mode,
     turn_can_write_or_exec,
 )
@@ -486,15 +487,18 @@ def route_modules(
 # ── Intents ("/" menu in the chat composer) ─────────────────────────────────
 #
 # An intent is the user saying what the turn is about, so the prompt doesn't
-# have to be guessed from keywords. It only picks prompt sections — tool
-# access stays the mode∩panel floor — and misses still escalate, so a wrong
-# pick costs a round, never a wrong write. An intent whose tool the turn
-# can't use (e.g. Run in Generation mode) is ignored and the turn is routed
-# from the text as usual.
+# have to be guessed from keywords. It picks prompt sections and trims the
+# ADVERTISED tool list to what the pick needs (`intent_tools`); tool access
+# stays the mode∩panel floor. Misses still escalate — a section left out, or
+# a call to an allowed tool that wasn't listed — so a wrong pick costs a
+# round, never a wrong write. An intent whose tool the turn can't use (e.g.
+# Run in Generation mode) is ignored and the turn is routed from the text.
 
 
 @dataclass(frozen=True)
 class Intent:
+    # As the composer menu shows it (client intents.ts).
+    label: str
     modules: tuple[str, ...]
     # Signals the intent stands for. Added to the turn's signals (and, via
     # the stored message, to the next few turns' sticky signals).
@@ -504,42 +508,81 @@ class Intent:
     # Optional modules a message signal can add (an "email me" in a
     # Create-workflow message still loads the email guide).
     addons: tuple[tuple[str, str], ...] = ()
+    # Write / run tools the turn advertises besides the read tools, which
+    # are always sent (see `intent_tools`).
+    tools: tuple[str, ...] = ()
+    # Write / run tools a signal in the message itself adds ("…and run it"
+    # in a Create-script message keeps `run_script`).
+    tool_addons: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 _WORKFLOW_ADDONS = (("email", "workflow.email"), ("decision", "workflow.decision"))
 _RUN_ADDONS = (("investigate", "investigate"),)
 
+_SCRIPT_WRITES = ("create_script", "update_script")
+_WORKFLOW_WRITES = ("create_workflow", "update_workflow")
+# A workflow build often writes the scripts it runs, too.
+_ALL_WRITES = _SCRIPT_WRITES + _WORKFLOW_WRITES
+_WORKFLOW_RUNS = ("preview_workflow_run", "run_workflow", "rerun_workflow")
+_SCRIPT_RUNS = ("run_script",)
+
 INTENTS: dict[str, Intent] = {
     "workflow.create": Intent(
-        ("workflow.build",), ("workflow", "build"), "create_workflow",
-        _WORKFLOW_ADDONS,
+        "Create workflow", ("workflow.build",), ("workflow", "build"),
+        "create_workflow", _WORKFLOW_ADDONS,
+        tools=_ALL_WRITES, tool_addons=(("run", _WORKFLOW_RUNS),),
     ),
     "workflow.update": Intent(
-        ("workflow.build",), ("workflow", "build"), "update_workflow",
-        _WORKFLOW_ADDONS,
+        "Update workflow", ("workflow.build",), ("workflow", "build"),
+        "update_workflow", _WORKFLOW_ADDONS,
+        tools=_ALL_WRITES, tool_addons=(("run", _WORKFLOW_RUNS),),
     ),
     "workflow.analyze": Intent(
-        ("workflow.read",), ("workflow",), "read_workflow",
+        "Explain workflow", ("workflow.read",), ("workflow",), "read_workflow",
+        tool_addons=(("build", _ALL_WRITES), ("run", _WORKFLOW_RUNS)),
     ),
     "workflow.run": Intent(
-        ("exec.workflow",), ("workflow", "run"), "preview_workflow_run",
-        _RUN_ADDONS,
+        "Run workflow", ("exec.workflow",), ("workflow", "run"),
+        "preview_workflow_run", _RUN_ADDONS,
+        tools=_WORKFLOW_RUNS, tool_addons=(("build", _ALL_WRITES),),
     ),
     "script.create": Intent(
-        ("script.build",), ("script", "build"), "create_script",
+        "Create script", ("script.build",), ("script", "build"),
+        "create_script",
+        tools=_SCRIPT_WRITES,
+        tool_addons=(("run", _SCRIPT_RUNS), ("workflow", _WORKFLOW_WRITES)),
     ),
     "script.update": Intent(
-        ("script.build",), ("script", "build"), "update_script",
+        "Update script", ("script.build",), ("script", "build"),
+        "update_script",
+        tools=_SCRIPT_WRITES,
+        tool_addons=(("run", _SCRIPT_RUNS), ("workflow", _WORKFLOW_WRITES)),
     ),
-    "script.analyze": Intent((), ("script",), "read_script"),
+    "script.analyze": Intent(
+        "Explain script", (), ("script",), "read_script",
+        tool_addons=(("build", _SCRIPT_WRITES), ("run", _SCRIPT_RUNS)),
+    ),
     "script.run": Intent(
-        ("exec.script",), ("script", "run"), "run_script", _RUN_ADDONS,
+        "Run script", ("exec.script",), ("script", "run"), "run_script",
+        _RUN_ADDONS,
+        tools=_SCRIPT_RUNS, tool_addons=(("build", _SCRIPT_WRITES),),
     ),
+    # The fix is applied on the user's approval — normally the next message,
+    # which has every tool again. "…and fix it" keeps the fix tools.
     "run.investigate": Intent(
-        ("investigate",), ("run", "investigate"), "read_run_logs",
+        "Investigate a failed run", ("investigate",), ("run", "investigate"),
+        "read_run_logs",
+        tool_addons=(
+            ("build", _ALL_WRITES + ("rerun_workflow",) + _SCRIPT_RUNS),
+        ),
     ),
-    "run.history": Intent(("runs",), ("run",), "get_execution_histories"),
-    "vault.find": Intent(("vault",), ("vault",), "list_vault_resources"),
+    "run.history": Intent(
+        "Run history", ("runs",), ("run",), "get_execution_histories",
+    ),
+    "vault.find": Intent(
+        "Find servers & credentials", ("vault",), ("vault",),
+        "list_vault_resources",
+    ),
 }
 
 
@@ -551,6 +594,14 @@ def _check_intents() -> None:
     }
     if bad:
         raise RuntimeError(f"Intents name unknown modules: {sorted(bad)}")
+    # Intent tools are write / run tools; the read tools are always sent.
+    known = set(get_mode_allowed_tools("execution"))
+    named = {
+        t for intent in INTENTS.values()
+        for t in (*intent.tools, *(t for _, ts in intent.tool_addons for t in ts))
+    }
+    if named - known:
+        raise RuntimeError(f"Intents name unknown tools: {sorted(named - known)}")
 
 
 _check_intents()
@@ -832,6 +883,42 @@ def intent_selection(
     if set(selection.sections) >= full_sections(mode, panel):
         return None
     return selection
+
+
+def intent_tools(
+    name: str,
+    message: str,
+    *,
+    allowed: Iterable[str] | None,
+    panel: str = "",
+    history: list[dict[str, Any]] | None = None,
+) -> frozenset[str] | None:
+    """Tools an intent turn advertises, or None (= every allowed tool).
+
+    The read tools always, plus the intent's write / run tools and those a
+    signal in THIS message asks for ("…and run it"). Only the current pick
+    narrows: the next message without one gets the full list back. Tools
+    called anywhere in the history sent along stay listed, so no provider
+    sees a call to a tool it wasn't given. Always a subset of `allowed` —
+    it can only shrink the list; dispatch still checks `allowed`.
+    """
+    intent = INTENTS.get(name)
+    if intent is None or allowed is None:
+        return None
+    allowed_set = set(allowed)
+    wanted = set(get_mode_allowed_tools("research")) | set(intent.tools)
+    # Message + panel only: the history's sticky signals would hand back
+    # the very tools the pick is meant to leave out.
+    said = set(detect_signals(message, panel=panel))
+    for signal, tools in intent.tool_addons:
+        if signal in said:
+            wanted.update(tools)
+    for m in history or []:
+        wanted.update(_tool_names(m))
+    wanted &= allowed_set
+    if wanted >= allowed_set:
+        return None
+    return frozenset(wanted)
 
 
 def history_has_tool_traffic(history: list[dict[str, Any]]) -> bool:
