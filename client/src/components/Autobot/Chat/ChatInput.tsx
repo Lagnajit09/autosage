@@ -1,39 +1,52 @@
-import { Plus, Send, X, Zap } from "lucide-react";
+import { Send } from "lucide-react";
 import React, { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuPortal,
-  DropdownMenuSeparator,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import {
-  Command,
-  CommandEmpty,
-  CommandGroup,
-  CommandInput,
-  CommandItem,
-  CommandList,
-} from "@/components/ui/command";
-// import { categories, subCategories, quickActions } from "@/utils/categories";
 import { useLoading } from "@/contexts/loading/loading-context";
+import { useAuth } from "@clerk/clerk-react";
 import { useParams } from "react-router-dom";
 import InputTypeGroup, { type ChatMode } from "./InputTypeGroup";
+import IntentMenu, { IntentChip } from "./IntentMenu";
+import MentionMenu, { MentionChip } from "./MentionMenu";
+import {
+  INTENT_BY_ID,
+  intentAvailability,
+  matchIntents,
+  type ComposerIntent,
+  type IntentId,
+} from "./intents";
+import {
+  MAX_MENTION_QUERY,
+  isRowSelectable,
+  mentionRows,
+  mentionsInText,
+  sameMention,
+  splitMentions,
+  useMentionSearch,
+  type Mention,
+  type MentionKind,
+  type MentionRow,
+} from "./mentions";
+
+/** What a message carries besides its text. */
+export interface ComposerExtras {
+  /** "/" menu pick. */
+  intent?: IntentId;
+  /** "@" picks still present in the text. */
+  mentions?: Mention[];
+}
 
 type Props = {
-  handleSubmit: (e: React.FormEvent, value: string, category: string) => void;
+  handleSubmit: (
+    e: React.FormEvent,
+    value: string,
+    extras: ComposerExtras,
+  ) => void;
   /** Parent gates input during an in-flight stream — sending twice would
    * race two SSE streams against one thread. */
   disabled?: boolean;
@@ -47,11 +60,29 @@ type Props = {
   seed?: { text: string; nonce: number };
 };
 
-const MODE_PLACEHOLDERS: Record<ChatMode, string> = {
-  research: "Ask about your scripts, workflows, or vault…",
-  generation: "Describe a script or workflow to create…",
-  execution: "Ask me to run, watch, or investigate a workflow…",
+/** Shared by the textarea and its coloured backdrop — they must match. */
+const COMPOSER_TEXT_STYLE: React.CSSProperties = {
+  fontSize: "16px",
+  lineHeight: "1.6",
+  fontFamily:
+    '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
 };
+
+const MODE_PLACEHOLDERS: Record<ChatMode, string> = {
+  research: "Ask about your scripts, workflows, or vault… (/ actions, @ mention)",
+  generation: "Describe a script or workflow to create… (/ actions, @ mention)",
+  execution:
+    "Ask me to run, watch, or investigate a workflow… (/ actions, @ mention)",
+};
+
+// "/" or "@" counts as a menu trigger at the start or after whitespace —
+// not inside "a/b", an email address or a path.
+const typedTrigger = (value: string, cursorPos: number, char: string) =>
+  value[cursorPos - 1] === char &&
+  (cursorPos === 1 || /\s/.test(value[cursorPos - 2] ?? ""));
+
+// The "/" filter text stays short; past this it's a message, not a search.
+const MAX_QUERY_CHARS = 30;
 
 const ChatInput = ({
   handleSubmit,
@@ -68,18 +99,61 @@ const ChatInput = ({
   // global route-loading flag. Both should block input.
   const isDisabled = disabled || isLoading;
   const [inputValue, setInputValue] = useState("");
-  const [showAtMenu, setShowAtMenu] = useState(false);
-  const [atMenuPosition, setAtMenuPosition] = useState<{
-    x: number;
-    y: number;
-  }>({ x: 0, y: 0 });
-  const [atSymbolIndex, setAtSymbolIndex] = useState<number>(-1);
-  const [searchQuery, setSearchQuery] = useState("");
 
-  const [selectedCategory, setSelectedCategory] = useState("ServiceNow");
+  // "/" menu: open while the caret sits after a "/" typed at the start of
+  // the input or after whitespace; the text after it filters the list.
+  const [intentId, setIntentId] = useState<IntentId | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(-1);
+  const [query, setQuery] = useState("");
+  const [activeIndex, setActiveIndex] = useState(0);
+
+  // "@" menu: same trigger rule; the text after "@" is a server search.
+  const { getToken } = useAuth();
+  const [mentions, setMentions] = useState<Mention[]>([]);
+  const [mentionOpen, setMentionOpen] = useState(false);
+  const [atIndex, setAtIndex] = useState(-1);
+  const [mentionQuery, setMentionQuery] = useState("");
+  const [mentionKind, setMentionKind] = useState<MentionKind | null>(null);
+  const [mentionActive, setMentionActive] = useState(0);
+  const search = useMentionSearch(
+    mentionOpen && !isDisabled,
+    mentionQuery,
+    mentionKind,
+    getToken,
+  );
+  const rows = React.useMemo(
+    () => mentionRows(search.data, mentionKind),
+    [search.data, mentionKind],
+  );
+  const rowSelectable = React.useCallback(
+    (i: number) => isRowSelectable(rows[i], mentions),
+    [rows, mentions],
+  );
+
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
-  const commandInputRef = React.useRef<HTMLInputElement | null>(null);
+  // Coloured copy of the text drawn behind the (transparent-text) textarea,
+  // so "@Name" mentions can have their own colour.
+  const backdropRef = React.useRef<HTMLDivElement | null>(null);
   const maxHeightPx = 160;
+
+  const syncBackdrop = React.useCallback(() => {
+    const el = textareaRef.current;
+    const bd = backdropRef.current;
+    if (!el || !bd) return;
+    // Same scrollbar = same wrap width; same scrollTop = same lines in view.
+    bd.style.overflowY = el.style.overflowY;
+    bd.scrollTop = el.scrollTop;
+  }, []);
+
+  const intent = intentId ? INTENT_BY_ID[intentId] : null;
+  const items = React.useMemo(() => matchIntents(query), [query]);
+  const selectable = React.useCallback(
+    (i: number) =>
+      !!items[i] &&
+      intentAvailability(items[i], mode, executionEnabled).kind !== "locked",
+    [items, mode, executionEnabled],
+  );
 
   const handleAutoResize = React.useCallback(() => {
     const el = textareaRef.current;
@@ -88,140 +162,310 @@ const ChatInput = ({
     const newHeight = Math.min(el.scrollHeight, maxHeightPx);
     el.style.height = `${newHeight}px`;
     el.style.overflowY = el.scrollHeight > maxHeightPx ? "auto" : "hidden";
+    syncBackdrop();
+  }, [syncBackdrop]);
+
+  const closeMenu = React.useCallback(() => {
+    setMenuOpen(false);
+    setSlashIndex(-1);
+    setQuery("");
   }, []);
 
-  const getCaretCoordinates = () => {
-    const el = textareaRef.current;
-    if (!el) return { x: 0, y: 0 };
+  const closeMentionMenu = React.useCallback(() => {
+    setMentionOpen(false);
+    setAtIndex(-1);
+    setMentionQuery("");
+    setMentionKind(null);
+  }, []);
 
-    const position = el.selectionStart;
-    const div = document.createElement("div");
-    const style = getComputedStyle(el);
+  // New results → highlight the first pickable row.
+  React.useEffect(() => {
+    const i = rows.findIndex((r) => isRowSelectable(r, mentions));
+    setMentionActive(i < 0 ? 0 : i);
+    // Only when the rows change — not on every pick.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rows]);
 
-    [
-      "fontFamily",
-      "fontSize",
-      "fontWeight",
-      "lineHeight",
-      "letterSpacing",
-      "whiteSpace",
-      "wordWrap",
-    ].forEach((prop) => {
-      (div.style as CSSStyleDeclaration)[prop] = (style as CSSStyleDeclaration)[
-        prop
-      ];
+  // A mention whose "@Name" was deleted from the text is dropped too.
+  React.useEffect(() => {
+    setMentions((prev) => {
+      const kept = mentionsInText(inputValue, prev);
+      return kept.length === prev.length ? prev : kept;
     });
+  }, [inputValue]);
 
-    div.style.position = "absolute";
-    div.style.visibility = "hidden";
-    div.style.width = `${el.clientWidth}px`;
-    div.style.padding = style.padding;
-
-    document.body.appendChild(div);
-
-    const textBeforeCaret = el.value.substring(0, position);
-    div.textContent = textBeforeCaret;
-
-    const span = document.createElement("span");
-    span.textContent = el.value.substring(position) || ".";
-    div.appendChild(span);
-
-    const rect = el.getBoundingClientRect();
-
-    const formContainer = el.closest(".relative");
-    const containerRect = formContainer?.getBoundingClientRect();
-
-    const coordinates = {
-      x: containerRect
-        ? span.offsetLeft + (rect.left - containerRect.left) - el.scrollLeft
-        : span.offsetLeft + rect.left - el.scrollLeft,
-      y: containerRect
-        ? span.offsetTop + (rect.top - containerRect.top) - el.scrollTop
-        : span.offsetTop + rect.top - el.scrollTop,
-    };
-
-    document.body.removeChild(div);
-    return coordinates;
-  };
+  const firstSelectable = React.useCallback(
+    (list: ComposerIntent[]) => {
+      const i = list.findIndex(
+        (it) => intentAvailability(it, mode, executionEnabled).kind !== "locked",
+      );
+      return i < 0 ? 0 : i;
+    },
+    [mode, executionEnabled],
+  );
 
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
     const cursorPos = e.target.selectionStart;
-
     setInputValue(value);
 
-    if (value[cursorPos - 1] === "@") {
-      const coords = getCaretCoordinates();
-      setAtMenuPosition(coords);
-      setAtSymbolIndex(cursorPos - 1);
-      setShowAtMenu(true);
-      setSearchQuery("");
-      // Focus the command input after a short delay
-      setTimeout(() => {
-        commandInputRef.current?.focus();
-      }, 50);
-    } else if (showAtMenu) {
-      const textAfterAt = value.substring(atSymbolIndex + 1, cursorPos);
-      if (value[atSymbolIndex] !== "@" || textAfterAt.includes(" ")) {
-        setShowAtMenu(false);
-        setSearchQuery("");
-      } else {
-        // Update search query based on text after @
-        setSearchQuery(textAfterAt);
+    if (typedTrigger(value, cursorPos, "/")) {
+      closeMentionMenu();
+      setSlashIndex(cursorPos - 1);
+      setQuery("");
+      setActiveIndex(firstSelectable(matchIntents("")));
+      setMenuOpen(true);
+      return;
+    }
+    if (typedTrigger(value, cursorPos, "@")) {
+      closeMenu();
+      setAtIndex(cursorPos - 1);
+      setMentionQuery("");
+      setMentionKind(null);
+      setMentionOpen(true);
+      return;
+    }
+    if (mentionOpen) {
+      const text = value.substring(atIndex + 1, cursorPos);
+      if (
+        value[atIndex] !== "@" ||
+        cursorPos <= atIndex ||
+        text.includes("\n") ||
+        text.includes("@") ||
+        text.length > MAX_MENTION_QUERY ||
+        // Nothing matched and they kept typing words — it's a sentence.
+        (search.data && !search.loading && rows.length === 0 && /\s$/.test(text))
+      ) {
+        closeMentionMenu();
+        return;
+      }
+      setMentionQuery(text);
+      return;
+    }
+    if (!menuOpen) return;
+    const text = value.substring(slashIndex + 1, cursorPos);
+    const matches = matchIntents(text);
+    if (
+      value[slashIndex] !== "/" ||
+      cursorPos <= slashIndex ||
+      text.includes("\n") ||
+      text.length > MAX_QUERY_CHARS ||
+      // "/etc/hosts", "/tmp" — a path, not a menu search.
+      text.includes("/") ||
+      (matches.length === 0 && text.length >= 3)
+    ) {
+      closeMenu();
+      return;
+    }
+    setQuery(text);
+    setActiveIndex(firstSelectable(matches));
+  };
+
+  const selectIntent = (picked: ComposerIntent) => {
+    const availability = intentAvailability(picked, mode, executionEnabled);
+    if (availability.kind === "locked") return;
+    if (availability.kind === "switch") onModeChange?.(availability.mode);
+
+    // Remove the "/query" text the menu was filtering on.
+    const el = textareaRef.current;
+    const cursorPos = el?.selectionStart ?? slashIndex + 1 + query.length;
+    const before = inputValue.substring(0, slashIndex);
+    const after = inputValue.substring(cursorPos);
+    const next = `${before}${after}`;
+    setInputValue(next);
+    setIntentId(picked.id);
+    closeMenu();
+    requestAnimationFrame(() => {
+      if (!el) return;
+      el.focus();
+      el.selectionStart = before.length;
+      el.selectionEnd = before.length;
+      handleAutoResize();
+    });
+  };
+
+  // The "/" button: same as typing "/" at the caret, so typing after it
+  // still filters the menu. Clicking again while open takes the "/" back out.
+  const toggleIntentMenu = () => {
+    if (isDisabled) return;
+    const el = textareaRef.current;
+    if (menuOpen) {
+      const cursorPos = el?.selectionStart ?? slashIndex + 1 + query.length;
+      const before = inputValue.substring(0, slashIndex);
+      const after = inputValue.substring(Math.max(cursorPos, slashIndex + 1));
+      setInputValue(`${before}${after}`);
+      closeMenu();
+      requestAnimationFrame(() => {
+        if (!el) return;
+        el.focus();
+        el.selectionStart = before.length;
+        el.selectionEnd = before.length;
+        handleAutoResize();
+      });
+      return;
+    }
+    closeMentionMenu();
+    const pos = el?.selectionStart ?? inputValue.length;
+    const before = inputValue.substring(0, pos);
+    const after = inputValue.substring(el?.selectionEnd ?? pos);
+    // A "/" only opens the menu at the start or after whitespace.
+    const lead = before && !/\s$/.test(before) ? " " : "";
+    const next = `${before}${lead}/${after}`;
+    const at = before.length + lead.length;
+    setInputValue(next);
+    setSlashIndex(at);
+    setQuery("");
+    setActiveIndex(firstSelectable(matchIntents("")));
+    setMenuOpen(true);
+    requestAnimationFrame(() => {
+      if (!el) return;
+      el.focus();
+      el.selectionStart = at + 1;
+      el.selectionEnd = at + 1;
+      handleAutoResize();
+    });
+  };
+
+  const selectMention = (row: MentionRow) => {
+    if (row.type === "more") {
+      setMentionKind(row.kind);
+      return;
+    }
+    if (!isRowSelectable(row, mentions)) return;
+    const picked = row.mention;
+    // Replace the "@query" text with "@Name ".
+    const el = textareaRef.current;
+    const cursorPos = el?.selectionStart ?? atIndex + 1 + mentionQuery.length;
+    const before = inputValue.substring(0, atIndex);
+    const after = inputValue.substring(cursorPos);
+    const token = `@${picked.name} `;
+    setInputValue(`${before}${token}${after}`);
+    setMentions((prev) =>
+      prev.some((m) => sameMention(m, picked)) ? prev : [...prev, picked],
+    );
+    closeMentionMenu();
+    const caret = before.length + token.length;
+    requestAnimationFrame(() => {
+      if (!el) return;
+      el.focus();
+      el.selectionStart = caret;
+      el.selectionEnd = caret;
+      handleAutoResize();
+    });
+  };
+
+  const moveMentionActive = (step: 1 | -1) => {
+    if (!rows.length) return;
+    let i = mentionActive;
+    for (let n = 0; n < rows.length; n += 1) {
+      i = (i + step + rows.length) % rows.length;
+      if (rowSelectable(i)) {
+        setMentionActive(i);
+        return;
       }
     }
   };
 
-  const handleCategorySelect = (categoryName: string) => {
-    if (atSymbolIndex === -1) return;
-
-    const beforeAt = inputValue.substring(0, atSymbolIndex);
-    const cursorPos = textareaRef.current?.selectionStart || atSymbolIndex + 1;
-    const afterCursor = inputValue.substring(cursorPos);
-    const newValue = `${beforeAt}${afterCursor}`;
-
-    setInputValue(newValue);
-    setShowAtMenu(false);
-    setAtSymbolIndex(-1);
-    setSelectedCategory(categoryName);
-    setSearchQuery("");
-
-    textareaRef.current?.focus();
-    // Set cursor position after the category selection
-    setTimeout(() => {
-      if (textareaRef.current) {
-        textareaRef.current.selectionStart = beforeAt.length;
-        textareaRef.current.selectionEnd = beforeAt.length;
+  const moveActive = (step: 1 | -1) => {
+    if (!items.length) return;
+    let i = activeIndex;
+    for (let n = 0; n < items.length; n += 1) {
+      i = (i + step + items.length) % items.length;
+      if (selectable(i)) {
+        setActiveIndex(i);
+        return;
       }
-    }, 0);
+    }
+  };
+
+  const submit = (e: React.FormEvent | React.KeyboardEvent) => {
+    // Swallow while disabled — never let a parent see a submit for a
+    // content state they can't act on. Also skip empties.
+    if (isDisabled) return;
+    if (!inputValue.trim()) return;
+    const sent = mentionsInText(inputValue, mentions);
+    handleSubmit(e as React.FormEvent, inputValue, {
+      intent: intentId ?? undefined,
+      mentions: sent.length ? sent : undefined,
+    });
+    setInputValue("");
+    setIntentId(null);
+    setMentions([]);
+    closeMenu();
+    closeMentionMenu();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Escape" && showAtMenu) {
-      setShowAtMenu(false);
-      setSearchQuery("");
+    if (mentionOpen) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeMentionMenu();
+        return;
+      }
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        moveMentionActive(e.key === "ArrowDown" ? 1 : -1);
+        return;
+      }
+      if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+        if (rowSelectable(mentionActive)) {
+          e.preventDefault();
+          selectMention(rows[mentionActive]);
+          return;
+        }
+        // Nothing to pick — the "@…" is just text; fall through to send.
+        closeMentionMenu();
+      }
+    }
+
+    if (menuOpen) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeMenu();
+        return;
+      }
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        moveActive(e.key === "ArrowDown" ? 1 : -1);
+        return;
+      }
+      if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+        if (selectable(activeIndex)) {
+          e.preventDefault();
+          selectIntent(items[activeIndex]);
+          return;
+        }
+        // Nothing to pick — the "/…" is just text; fall through to send.
+        closeMenu();
+      }
+    }
+
+    // Backspace in an empty composer removes the picked intent.
+    if (
+      e.key === "Backspace" &&
+      intentId &&
+      !inputValue &&
+      textareaRef.current?.selectionStart === 0
+    ) {
+      setIntentId(null);
       return;
     }
 
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (showAtMenu) {
-        setShowAtMenu(false);
-        setSearchQuery("");
-      } else {
-        // Swallow Enter while disabled — never let a parent see a submit
-        // for a content state they can't act on. Also skip empties.
-        if (isDisabled) return;
-        if (!inputValue.trim()) return;
-        handleSubmit(e, inputValue, selectedCategory);
-        setInputValue("");
-      }
+      submit(e);
     }
   };
 
   React.useEffect(() => {
     handleAutoResize();
   }, [handleAutoResize]);
+
+  // A mode switch that can't serve the picked intent drops it (e.g. the
+  // user picked "Run workflow", then went back to Research).
+  React.useEffect(() => {
+    if (intent && !intent.modes.includes(mode)) setIntentId(null);
+  }, [intent, mode]);
 
   // Seed the composer from an external action (history row, "Run it now")
   // without sending — the user reviews and presses send. `nonce` lets the
@@ -243,127 +487,160 @@ const ChatInput = ({
   }, [seed?.nonce]);
 
   React.useEffect(() => {
+    if (!menuOpen && !mentionOpen) return;
     const handleClickOutside = (e: MouseEvent) => {
       if (
-        showAtMenu &&
         textareaRef.current &&
         !textareaRef.current.contains(e.target as Node) &&
-        !(e.target as Element).closest("[data-at-menu]")
+        !(e.target as Element).closest(
+          "[data-intent-menu],[data-intent-trigger],[data-mention-menu]",
+        )
       ) {
-        setShowAtMenu(false);
-        setSearchQuery("");
+        closeMenu();
+        closeMentionMenu();
       }
     };
-
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, [showAtMenu]);
-
-  React.useEffect(() => {
-    if (!showAtMenu) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setShowAtMenu(false);
-        setSearchQuery("");
-        // Ensure textarea regains focus and current text is selected for quick editing
-        if (textareaRef.current) {
-          textareaRef.current.focus();
-        }
-      }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [showAtMenu]);
+  }, [menuOpen, mentionOpen, closeMenu, closeMentionMenu]);
 
   return (
     <div className={`thin-scrollbar ${id ? "w-full" : "w-full mx-auto"}`}>
       <div className="relative w-[100%] mx-auto">
-        {/* @ Menu with Combobox */}
-        {showAtMenu && (
-          <div
-            data-at-menu
-            className="absolute z-50 w-[220px] bg-white dark:bg-slate-800 rounded-lg border border-gray-300 dark:border-slate-700 shadow-lg"
-            style={{
-              left: `${atMenuPosition.x}px`,
-              bottom: `calc(100% - ${atMenuPosition.y}px + 10px)`,
-            }}
-          >
-            {/* <Command className="rounded-lg border-0">
-              <CommandInput
-                ref={commandInputRef}
-                placeholder="Search categories..."
-                className="h-9"
-                value={searchQuery}
-                onValueChange={setSearchQuery}
-              />
-              <CommandList>
-                <CommandEmpty>No category found.</CommandEmpty>
-                <CommandGroup>
-                  {categories.map((category) => {
-                    const CategoryIcon = category.icon as React.ComponentType<{
-                      size?: number;
-                      className?: string;
-                    }>;
-                    return (
-                      <CommandItem
-                        key={category.id}
-                        value={category.name}
-                        onSelect={() => handleCategorySelect(category.name)}
-                        className="flex items-center gap-2 cursor-pointer"
-                      >
-                        <CategoryIcon size={16} className={category.color} />
-                        <span className="text-sm font-normal">
-                          {category.name}
-                        </span>
-                      </CommandItem>
-                    );
-                  })}
-                </CommandGroup>
-              </CommandList>
-            </Command> */}
-          </div>
+        {menuOpen && !isDisabled && (
+          <IntentMenu
+            items={items}
+            activeIndex={activeIndex}
+            mode={mode}
+            executionEnabled={executionEnabled}
+            onHover={(i) => selectable(i) && setActiveIndex(i)}
+            onSelect={selectIntent}
+          />
+        )}
+        {mentionOpen && !isDisabled && (
+          <MentionMenu
+            rows={rows}
+            activeIndex={mentionActive}
+            query={mentionQuery}
+            kind={mentionKind}
+            loading={search.loading}
+            failed={search.failed}
+            hasData={!!search.data}
+            kindHasMore={!!(mentionKind && search.data?.more[mentionKind])}
+            picked={mentions}
+            onKind={setMentionKind}
+            onHover={(i) => rowSelectable(i) && setMentionActive(i)}
+            onSelect={selectMention}
+          />
         )}
 
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            if (isDisabled) return;
-            if (!inputValue.trim()) return;
-            handleSubmit(e, inputValue, selectedCategory);
-            setInputValue("");
+            submit(e);
           }}
           className="flex px-2"
         >
           <div className="w-full flex flex-col justify-between bg-gray-100 dark:bg-[#272727] rounded-2xl border border-gray-300 dark:border-transparent px-2 py-2 shadow-md">
-            <Textarea
-              placeholder={placeholder ?? MODE_PLACEHOLDERS[mode]}
-              className="resize-none border-0 focus-visible:ring-0 focus-visible:ring-offset-0 px-2 py-2 bg-transparent my-auto shadow-none thin-scrollbar text-gray-900 dark:text-gray-100 placeholder:text-gray-500 dark:placeholder:text-gray-400 disabled:opacity-60"
-              rows={2}
-              ref={textareaRef}
-              value={inputValue}
-              disabled={isDisabled}
-              onInput={handleAutoResize}
-              onChange={handleInputChange}
-              onKeyDown={handleKeyDown}
-              style={{
-                minHeight: "auto",
-                fontSize: "16px",
-                lineHeight: "1.6",
-                maxHeight: maxHeightPx,
-                overflowY: "hidden",
-                fontFamily:
-                  '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
-              }}
-            />
+            {mentions.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 px-2 pt-1">
+                {mentions.map((m) => (
+                  <MentionChip
+                    key={`${m.kind}-${m.id}`}
+                    mention={m}
+                    // The "@Name" text stays; it's just no longer a link.
+                    onRemove={() =>
+                      setMentions((prev) => prev.filter((p) => !sameMention(p, m)))
+                    }
+                  />
+                ))}
+              </div>
+            )}
+            <div className="relative my-auto">
+              {/* Backdrop: must match the textarea's font, padding and
+                  wrapping exactly, or the caret drifts off the text. Colour
+                  only — never weight/size — for the same reason. */}
+              <div
+                ref={backdropRef}
+                aria-hidden
+                className={`pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words px-2 py-2 thin-scrollbar text-gray-900 dark:text-gray-100 ${
+                  isDisabled ? "opacity-60" : ""
+                }`}
+                style={COMPOSER_TEXT_STYLE}
+              >
+                {splitMentions(inputValue, mentions).map((part, i) =>
+                  typeof part === "string" ? (
+                    <React.Fragment key={i}>{part}</React.Fragment>
+                  ) : (
+                    <span
+                      key={i}
+                      className="text-sky-600 dark:text-sky-400"
+                    >
+                      @{part.name}
+                    </span>
+                  ),
+                )}
+                {/* A trailing newline needs a character after it to take up
+                    a line, as it does in the textarea. */}
+                {inputValue.endsWith("\n") ? " " : null}
+              </div>
+              <Textarea
+                placeholder={placeholder ?? MODE_PLACEHOLDERS[mode]}
+                className="relative resize-none border-0 focus-visible:ring-0 focus-visible:ring-offset-0 px-2 py-2 bg-transparent shadow-none thin-scrollbar text-transparent caret-gray-900 dark:caret-gray-100 placeholder:text-gray-500 dark:placeholder:text-gray-400 disabled:opacity-60"
+                rows={2}
+                ref={textareaRef}
+                value={inputValue}
+                disabled={isDisabled}
+                onInput={handleAutoResize}
+                onScroll={syncBackdrop}
+                onChange={handleInputChange}
+                onKeyDown={handleKeyDown}
+                aria-expanded={menuOpen || mentionOpen}
+                aria-haspopup="listbox"
+                style={{
+                  ...COMPOSER_TEXT_STYLE,
+                  minHeight: "auto",
+                  maxHeight: maxHeightPx,
+                  overflowY: "hidden",
+                }}
+              />
+            </div>
 
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
                 <InputTypeGroup
                   value={mode}
                   onChange={(m) => onModeChange?.(m)}
                   disabled={isDisabled}
                   executionEnabled={executionEnabled}
                 />
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      data-intent-trigger
+                      // Keep focus (and the caret) in the textarea.
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={toggleIntentMenu}
+                      disabled={isDisabled}
+                      aria-label="Choose an action"
+                      aria-pressed={menuOpen}
+                      className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border font-mono text-sm leading-none transition-colors disabled:opacity-40 ${
+                        menuOpen
+                          ? "border-purple-500 bg-purple-100 text-purple-700 dark:border-purple-400 dark:bg-purple-900/40 dark:text-purple-200"
+                          : "border-gray-300 text-gray-600 hover:bg-gray-200 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-700"
+                      }`}
+                    >
+                      /
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    <p>Actions</p>
+                  </TooltipContent>
+                </Tooltip>
+                {intent && (
+                  <IntentChip intent={intent} onRemove={() => setIntentId(null)} />
+                )}
               </div>
 
               <div className="flex items-center justify-between">
@@ -372,10 +649,7 @@ const ChatInput = ({
                     <Button
                       onClick={(e) => {
                         e.preventDefault();
-                        if (isDisabled) return;
-                        if (!inputValue.trim()) return;
-                        handleSubmit(e, inputValue, selectedCategory);
-                        setInputValue("");
+                        submit(e);
                       }}
                       type="submit"
                       disabled={isDisabled || !inputValue.trim()}
@@ -398,51 +672,3 @@ const ChatInput = ({
 };
 
 export default ChatInput;
-
-const QuickActionMenu = ({
-  onSendMessage,
-  selectedCategory,
-  setSelectedCategory,
-}: {
-  onSendMessage?: (message: string, category?: string) => void;
-  selectedCategory?: string;
-  setSelectedCategory?: (category: string) => void;
-}) => {
-  const { isLoading } = useLoading();
-  return (
-    <DropdownMenu>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <DropdownMenuTrigger asChild>
-            <Button
-              type="button"
-              className={`p-2 rounded-full bg-transparent text-black dark:text-white border-0 outline-none ring-0 focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0 focus-visible:ring-offset-0 data-[state=open]:outline-none data-[state=open]:ring-0 shadow-md ${
-                isLoading
-                  ? "opacity-60 cursor-not-allowed"
-                  : "hover:bg-gray-200 dark:hover:bg-gray-700"
-              }`}
-              disabled={isLoading}
-            >
-              <Plus size={18} />
-            </Button>
-          </DropdownMenuTrigger>
-        </TooltipTrigger>
-        <TooltipContent>
-          <p>Quick Actions</p>
-        </TooltipContent>
-      </Tooltip>
-      <DropdownMenuContent>
-        <DropdownMenuLabel className="flex items-center gap-2">
-          <Zap size={16} />
-          Quick Actions
-        </DropdownMenuLabel>
-        <DropdownMenuSeparator />
-        {/* <DynamicQuickActions
-          onSendMessage={onSendMessage}
-          selectedCategory={selectedCategory}
-          setSelectedCategory={setSelectedCategory}
-        /> */}
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
-};

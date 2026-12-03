@@ -12,6 +12,7 @@
  */
 
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -77,6 +78,11 @@ import {
 import { RunPanelProvider, useRunPanel } from "./run/RunPanelProvider";
 import RunPanel from "./run/RunPanel";
 import { ComposerSecretForm } from "./run/SecretForm";
+import type { ComposerExtras } from "./ChatInput";
+import { IntentChip } from "./IntentMenu";
+import { MentionChip } from "./MentionMenu";
+import { INTENT_BY_ID, type IntentId } from "./intents";
+import { splitMentions, type Mention } from "./mentions";
 import {
   ToolResultCard,
   richToolKind,
@@ -128,6 +134,8 @@ interface PendingAssistant {
 interface PendingUserMessage {
   content: string;
   clientId: string;
+  intent?: IntentId;
+  mentions?: Mention[];
 }
 
 // Falls back to a random string when `crypto.randomUUID` is unavailable.
@@ -538,7 +546,9 @@ const Interface = () => {
       content: string,
       clientId: string,
       activeMode: ChatMode,
+      extras: ComposerExtras = {},
     ): Promise<void> => {
+      const { intent, mentions } = extras;
       const controller = new AbortController();
       abortRef.current = controller;
 
@@ -573,6 +583,8 @@ const Interface = () => {
             client_id: clientId,
             content_type: "text/plain",
             mode: activeMode,
+            ...(intent ? { intent } : {}),
+            ...(mentions?.length ? { mentions } : {}),
           },
           (event: AutobotStreamEvent) => {
             switch (event.type) {
@@ -669,6 +681,8 @@ const Interface = () => {
                 tool_calls: [],
                 tool_call_id: "",
                 client_id: clientId,
+                intent: intent ?? null,
+                mentions: mentions?.length ? mentions : null,
                 // Turn start (not done-time) so the optimistic "Thought for Xs"
                 // duration is realistic until the canonical rows load.
                 created_at: new Date(startedAt).toISOString(),
@@ -717,7 +731,7 @@ const Interface = () => {
   );
 
   const handleSend = useCallback(
-    async (content: string) => {
+    async (content: string, extras: ComposerExtras = {}) => {
       const trimmed = content.trim();
       if (!trimmed || isStreaming) return;
       // Hard-block sends on archived threads — UI disables the input
@@ -737,7 +751,12 @@ const Interface = () => {
       setStreamError(null);
 
       const clientId = newClientId();
-      setPendingUser({ content: trimmed, clientId });
+      setPendingUser({
+        content: trimmed,
+        clientId,
+        intent: extras.intent,
+        mentions: extras.mentions,
+      });
       // Optimistic — server count is authoritative on next load.
       setUserMsgCount((c) => c + 1);
       setIsStreaming(true);
@@ -761,7 +780,7 @@ const Interface = () => {
           window.dispatchEvent(new CustomEvent(THREADS_CHANGED_EVENT));
         }
 
-        await runStream(activeThreadId, trimmed, clientId, mode);
+        await runStream(activeThreadId, trimmed, clientId, mode, extras);
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Failed to send.";
         setStreamError(msg);
@@ -806,10 +825,10 @@ const Interface = () => {
     }
   }, [thread, unarchiving, getToken]);
 
-  // Adapter for ChatInput's (e, value, category) signature.
+  // Adapter for ChatInput's (e, value, extras) signature.
   const onChatInputSubmit = useCallback(
-    (_e: React.FormEvent, value: string) => {
-      void handleSend(value);
+    (_e: React.FormEvent, value: string, extras: ComposerExtras) => {
+      void handleSend(value, extras);
     },
     [handleSend],
   );
@@ -1218,6 +1237,8 @@ const Interface = () => {
                   {pendingUser && (
                     <UserBubble
                       content={pendingUser.content}
+                      intent={pendingUser.intent}
+                      mentions={pendingUser.mentions}
                       userInitial={userInitial}
                     />
                   )}
@@ -1434,7 +1455,12 @@ interface TurnRowProps {
 const TurnRow = ({ turn, expanded, userInitial, renderMarkdown }: TurnRowProps) => (
   <>
     {turn.user && (
-      <UserBubble content={turn.user.content} userInitial={userInitial} />
+      <UserBubble
+        content={turn.user.content}
+        intent={turn.user.intent}
+        mentions={turn.user.mentions ?? undefined}
+        userInitial={userInitial}
+      />
     )}
     {turn.toolCalls.length > 0 &&
       (expanded ? (
@@ -1503,10 +1529,22 @@ const ThreadLimitBanner = ({ onNewThread }: { onNewThread: () => void }) => (
 
 interface UserBubbleProps {
   content: string;
+  /** "/" menu intent the message was sent with, shown as a chip. */
+  intent?: string | null;
+  /** "@" mentions — their "@Name" text renders as a chip. */
+  mentions?: Mention[];
   userInitial: string;
 }
 
-const UserBubble = ({ content, userInitial }: UserBubbleProps) => (
+const UserBubble = ({
+  content,
+  intent,
+  mentions,
+  userInitial,
+}: UserBubbleProps) => {
+  const picked = intent ? INTENT_BY_ID[intent] : undefined;
+  const parts = mentions?.length ? splitMentions(content, mentions) : [content];
+  return (
   <div className="w-full">
     {/* Right-aligned: bubble first, avatar after — convention for
      * "this is what YOU said." The tail-sharp corner lives on the
@@ -1514,14 +1552,26 @@ const UserBubble = ({ content, userInitial }: UserBubbleProps) => (
      * the avatar that sits to its right. */}
     <div className="w-full flex items-start gap-3 justify-end">
       <div className="bg-purple-100 dark:bg-purple-900/30 text-gray-900 dark:text-gray-100 px-5 py-3.5 rounded-2xl rounded-tr-sm max-w-[85%] text-sm leading-relaxed shadow-sm font-medium whitespace-pre-wrap break-words">
-        {content}
+        {picked && (
+          <span className="mb-1.5 block">
+            <IntentChip intent={picked} />
+          </span>
+        )}
+        {parts.map((part, i) =>
+          typeof part === "string" ? (
+            <Fragment key={i}>{part}</Fragment>
+          ) : (
+            <MentionChip key={i} mention={part} />
+          ),
+        )}
       </div>
       <div className="p-2 w-10 h-10 bg-purple-300/50 dark:bg-purple-500/30 text-gray-950 dark:text-gray-50 rounded-full flex items-center justify-center font-semibold shrink-0">
         {userInitial}
       </div>
     </div>
   </div>
-);
+  );
+};
 
 // Live "thinking"/elapsed timer for the in-flight turn: 12s, 1m 10s.
 const formatThinking = (seconds: number): string =>

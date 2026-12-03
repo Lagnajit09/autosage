@@ -127,7 +127,22 @@ export interface AutobotMessage {
   tool_calls: AutobotToolCall[];
   tool_call_id: string;
   client_id: string;
+  /** "/" menu intent the user picked (user messages only; null if typed). */
+  intent?: string | null;
+  /** "@" mentions (user messages only): ids + names of the user's own
+   * workflows / scripts / servers / credentials. */
+  mentions?: AutobotMention[] | null;
   created_at: string;
+}
+
+/** Mirrors `Message.mentions` items (Django validates the shape). */
+export interface AutobotMention {
+  kind: "workflow" | "script" | "server" | "credential";
+  id: string;
+  name: string;
+  vault_id?: string;
+  vault?: string;
+  credential_id?: string;
 }
 
 export interface AutobotSummary {

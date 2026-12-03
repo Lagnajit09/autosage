@@ -11,7 +11,11 @@
  */
 
 import { API_BASE_URL } from "../api-client";
-import type { AutobotContentType, AutobotMessage } from "./autobot";
+import type {
+  AutobotContentType,
+  AutobotMention,
+  AutobotMessage,
+} from "./autobot";
 
 const AI_BASE = "/api/ai";
 
@@ -78,6 +82,12 @@ export interface StreamMessageBody {
    * a hard tool-schema filter — panels can't reach tools outside scope
    * even if the model tries. */
   panel?: "script_editor" | "workflow_builder";
+  /** "/" menu intent (e.g. "workflow.create"). Only shapes which prompt
+   * sections Autobot sends; the server ignores one the mode can't use. */
+  intent?: string;
+  /** "@" picks — hints that save Autobot a lookup; the server re-checks
+   * the shape and every tool call stays scoped to the user. */
+  mentions?: AutobotMention[];
 }
 
 export interface StreamMessageOptions {
