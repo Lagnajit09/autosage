@@ -2,10 +2,53 @@ import re
 
 from rest_framework import serializers
 
-from autobot_api.models import LLMConfig, Message, Summary, Thread, UserSettings
+from autobot_api.models import (
+    MAX_MENTIONS,
+    MENTION_KINDS,
+    LLMConfig,
+    Message,
+    Summary,
+    Thread,
+    UserSettings,
+)
 
 # "<area>.<action>" — e.g. "workflow.create", "run.investigate".
 _INTENT_RE = re.compile(r"[a-z]{2,16}\.[a-z]{2,16}")
+# Resource ids: UUIDs (workflows, vault items) or integers (scripts).
+_MENTION_ID_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
+_MENTION_NAME_MAX = 255
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _clean_mention(item):
+    """One mention, normalised to the known keys — or a ValidationError."""
+    if not isinstance(item, dict):
+        raise serializers.ValidationError('Each mention must be an object.')
+    kind = item.get('kind')
+    if kind not in MENTION_KINDS:
+        raise serializers.ValidationError(
+            f'kind must be one of: {", ".join(MENTION_KINDS)}.'
+        )
+    out = {'kind': kind}
+    for key in ('id', 'vault_id', 'credential_id'):
+        value = item.get(key)
+        if value in (None, '') and key != 'id':
+            continue
+        value = str(value)
+        if not _MENTION_ID_RE.fullmatch(value):
+            raise serializers.ValidationError(f'Invalid mention {key}.')
+        out[key] = value
+    for key in ('name', 'vault'):
+        value = item.get(key)
+        if value in (None, '') and key != 'name':
+            continue
+        if not isinstance(value, str):
+            raise serializers.ValidationError(f'Mention {key} must be text.')
+        value = _CONTROL_RE.sub(' ', value).strip()[:_MENTION_NAME_MAX]
+        if not value:
+            raise serializers.ValidationError(f'Mention {key} is empty.')
+        out[key] = value
+    return out
 
 
 class LLMConfigSerializer(serializers.ModelSerializer):
@@ -184,9 +227,30 @@ class MessageSerializer(serializers.ModelSerializer):
             'client_id',
             'is_byo',
             'intent',
+            'mentions',
             'created_at',
         ]
         read_only_fields = ['id', 'created_at']
+
+    def validate_mentions(self, value):
+        # Shape + size only: the ids are the user's own resources at best
+        # and are re-checked by every tool call (scoped to the user).
+        if not value:
+            return None
+        if not isinstance(value, list):
+            raise serializers.ValidationError('Must be a JSON array.')
+        if len(value) > MAX_MENTIONS:
+            raise serializers.ValidationError(
+                f'At most {MAX_MENTIONS} mentions per message.'
+            )
+        out, seen = [], set()
+        for item in value:
+            clean = _clean_mention(item)
+            key = (clean['kind'], clean['id'])
+            if key not in seen:
+                seen.add(key)
+                out.append(clean)
+        return out
 
     def validate_intent(self, value):
         # Shape only — autobot owns the list of intents and ignores unknown
@@ -220,6 +284,10 @@ class MessageSerializer(serializers.ModelSerializer):
         if attrs.get('intent') and role != Message.Role.USER:
             raise serializers.ValidationError(
                 {'intent': 'Only user messages carry an intent.'}
+            )
+        if attrs.get('mentions') and role != Message.Role.USER:
+            raise serializers.ValidationError(
+                {'mentions': 'Only user messages carry mentions.'}
             )
         if role == Message.Role.TOOL:
             tool_call_id = attrs.get('tool_call_id', '')

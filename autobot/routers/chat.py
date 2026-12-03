@@ -67,6 +67,7 @@ from llm.context import (
     workflow_node_kinds,
     write_call_node_kinds,
 )
+from llm.mentions import mention_kinds, parse_mentions, render_mentions
 from llm.prompts import (
     get_mode_allowed_tools,
     get_panel_allowed_tools,
@@ -320,6 +321,7 @@ def _plan_context(
     tool_tokens: int,
     intent: str = "",
     allowed_tools: frozenset[str] | set[str] | None = None,
+    mention_kinds: tuple[str, ...] = (),
 ) -> _ContextPlan | None:
     """Pick this turn's prompt sections (`None` = switch off or failure).
 
@@ -338,6 +340,7 @@ def _plan_context(
     try:
         router = select_context(
             content, mode=mode, panel=panel, history=history, intent=intent,
+            mention_kinds=mention_kinds,
         )
         # A small-talk turn normally gets no tools, but keeps them when the
         # history it carries holds tool calls (see history_has_tool_traffic).
@@ -559,10 +562,14 @@ def _build_llm_messages(
     summary_text: str = "",
     mode: str = "",
     panel: str = "",
+    new_user_mentions: list[dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Assemble the messages list passed to litellm.
 
     Order: [system, ...history (chronological), new user].
+
+    User messages carry their "@" mentions as a block after the text
+    (`render_mentions`) — stored content stays what the user typed.
 
     Tool-call reconstruction: assistant turns may have empty `content`
     but carry `tool_calls`; tool turns carry `tool_call_id`. Both fields
@@ -615,6 +622,8 @@ def _build_llm_messages(
         )
         history = history[first_user_idx:]
 
+    # Raw text of the last message appended, when it's a user message.
+    last_user_raw: str | None = None
     for m in history:
         role = m.get("role")
         if role not in _LLM_ROLES:
@@ -656,16 +665,29 @@ def _build_llm_messages(
 
         else:  # user / system
             if content:
+                last_user_raw = content if role == "user" else None
+                if role == "user":
+                    content = render_mentions(
+                        content, parse_mentions(m.get("mentions")),
+                    )
                 out.append({"role": role, "content": content})
+                continue
+        last_user_raw = None
 
     # If history already ends with the new user turn (because we listed
-    # AFTER persisting the user message), don't duplicate it.
+    # AFTER persisting the user message), don't duplicate it. Compare the
+    # raw text — the stored copy's mentions block came from the same picks.
     if not (
         out
         and out[-1].get("role") == "user"
-        and out[-1].get("content") == new_user_content
+        and last_user_raw == new_user_content
     ):
-        out.append({"role": "user", "content": new_user_content})
+        out.append({
+            "role": "user",
+            "content": render_mentions(
+                new_user_content, new_user_mentions or [],
+            ),
+        })
     return out
 
 
@@ -885,6 +907,9 @@ async def post_message_stream(
     intent = resolve_intent(
         body.get("intent"), _effective_allowed_tools(mode, panel),
     )
+    # "@" mentions: untrusted hints (ids + names of the user's own
+    # resources). Shape-checked; tool calls stay user-scoped in Django.
+    mentions = parse_mentions(body.get("mentions"))
 
     client = get_django_client()
 
@@ -899,6 +924,8 @@ async def post_message_stream(
         user_payload["client_id"] = client_id
     if intent:
         user_payload["intent"] = intent
+    if mentions:
+        user_payload["mentions"] = mentions
     try:
         s, user_env = await client.request(
             method="POST",
@@ -1137,6 +1164,7 @@ async def post_message_stream(
             summary_text=existing_summary_text,
             mode=mode,
             panel=panel,
+            new_user_mentions=mentions,
         )
         allowed_tools = _effective_allowed_tools(mode, panel)
         tool_schemas = get_tool_schemas(
@@ -1159,6 +1187,7 @@ async def post_message_stream(
             tool_tokens=tool_tokens,
             intent=intent,
             allowed_tools=allowed_tools,
+            mention_kinds=mention_kinds(mentions),
         )
         # Dynamic context ("on"): send the narrowed prompt. Tool ACCESS is
         # untouched — `allowed_tools` still gates dispatch — only the prompt

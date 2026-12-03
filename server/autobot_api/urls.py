@@ -60,6 +60,13 @@ urlpatterns = [
         name='dashboard',
     ),
 
+    # ── "@" mention search (chat composer) ─────────────────────────────────
+    path(
+        'mentions/',
+        views.MentionSearchView.as_view(),
+        name='mention-search',
+    ),
+
     # ── Docs RAG search (Pillar A) ─────────────────────────────────────────
     # Public-permission, gated by X-Internal-Secret. Called by the autobot
     # search_docs tool over the internal bridge — no Clerk auth.

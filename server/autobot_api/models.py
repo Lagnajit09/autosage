@@ -20,6 +20,11 @@ DOC_EMBEDDING_DIMENSIONS = 768
 # chunk content up to this bound (so the model sees exactly what was embedded).
 DOC_CHUNK_MAX_CHARS = 1800
 
+# What the chat composer's "@" picker can mention (Message.mentions, the
+# /mentions/ search). Mirrors autobot llm/mentions.py and the SPA.
+MENTION_KINDS = ('workflow', 'script', 'server', 'credential')
+MAX_MENTIONS = 8
+
 
 class LLMConfig(models.Model):
     """A user's BYO LLM provider configuration for Autobot.
@@ -265,6 +270,14 @@ class Message(models.Model):
     # as a chip. A hint, never authorization — tool access is decided by
     # mode/panel in autobot. Null for typed messages and older rows.
     intent = models.CharField(max_length=40, null=True, blank=True)
+
+    # Resources the user "@"-mentioned in this message (chat composer), user
+    # messages only: [{"kind", "id", "name"} + "vault_id"/"vault" for vault
+    # items, "credential_id" for servers]. ids and names only. A hint that
+    # saves the model a lookup — never authorization: every tool call is
+    # still scoped to the user, so a forged id just isn't found. Null for
+    # messages without mentions and older rows.
+    mentions = models.JSONField(null=True, blank=True)
 
     # True when the turn was served from the user's BYO LLMConfig.
     # Distinguishes provider="gemini" via admin pool from provider="gemini"

@@ -57,6 +57,14 @@ class AutobotSustainedThrottle(UserRateThrottle):
 class AutobotMessageCreateThrottle(UserRateThrottle):
     scope = 'autobot_message_create'
 
+# The composer's "@" search fires as the user types (debounced), so it gets
+# its own, roomier budget instead of sharing autobot_burst / _sustained.
+class AutobotMentionBurstThrottle(UserRateThrottle):
+    scope = 'autobot_mention_burst'
+
+class AutobotMentionSustainedThrottle(UserRateThrottle):
+    scope = 'autobot_mention_sustained'
+
 
 # Sage conversations (sage_api): a turn is one write, opening /sessions a
 # couple of reads; summaries are rare.

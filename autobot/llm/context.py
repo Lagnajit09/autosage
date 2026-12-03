@@ -49,6 +49,7 @@ from llm.prompts import (
     resolve_mode,
     turn_can_write_or_exec,
 )
+from llm.mentions import MENTION_SIGNALS
 from settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -336,12 +337,33 @@ def _recent_node_kinds(history: list[dict[str, Any]]) -> frozenset[str]:
     return frozenset(kinds)
 
 
+def _mention_signals(kinds: Iterable[str]) -> set[str]:
+    return {MENTION_SIGNALS[k] for k in kinds if k in MENTION_SIGNALS}
+
+
+def _recent_mention_signals(history: list[dict[str, Any]]) -> set[str]:
+    """Signals of resources "@"-mentioned in the recent user turns (sticky:
+    "now run it" after "@deploy-db explain this")."""
+    found: set[str] = set()
+    for m in _recent_messages(history):
+        if m.get("role") == "user":
+            found |= _mention_signals(
+                x.get("kind") for x in m.get("mentions") or []
+                if isinstance(x, dict)
+            )
+    return found
+
+
 def detect_signals(
     message: str, *, panel: str = "", history: list[dict[str, Any]] | None = None,
+    mention_kinds: Iterable[str] = (),
 ) -> tuple[str, ...]:
-    """Coarse + fine intent signals, sorted (stable for logs)."""
+    """Coarse + fine intent signals, sorted (stable for logs).
+
+    `mention_kinds`: kinds of the resources "@"-mentioned in this message.
+    """
     text = (message or "").lower()
-    found: set[str] = set()
+    found: set[str] = _mention_signals(mention_kinds)
     for name, pattern in _COARSE_PATTERNS.items():
         if pattern.search(text):
             found.add(name)
@@ -355,6 +377,7 @@ def detect_signals(
         found.update(_TOOL_SIGNALS.get(tool, ()))
     found |= _recent_node_kinds(history or [])
     found |= _intent_signals(history or [])
+    found |= _recent_mention_signals(history or [])
     return tuple(sorted(found))
 
 
@@ -662,18 +685,24 @@ def select_context(
     panel: str = "",
     history: list[dict[str, Any]] | None = None,
     intent: str = "",
+    mention_kinds: Iterable[str] = (),
 ) -> ContextSelection:
     """Pick the prompt sections for one turn. Pure function.
 
     `intent` must already be resolved (`resolve_intent`); with one, the
     intent decides the modules and the text only adds its optional ones.
+    `mention_kinds`: kinds "@"-mentioned in this message — signals, and
+    never small talk ("hey @web-1" is about a server).
     """
-    signals = detect_signals(message, panel=panel, history=history)
+    mention_kinds = tuple(mention_kinds)
+    signals = detect_signals(
+        message, panel=panel, history=history, mention_kinds=mention_kinds,
+    )
 
     if intent in INTENTS:
         return _select_for_intent(intent, signals, mode=mode, panel=panel)
 
-    if is_small_talk(message):
+    if is_small_talk(message) and not mention_kinds:
         return ContextSelection(
             tier=TIER_CHAT,
             sections=ALWAYS_SECTIONS,

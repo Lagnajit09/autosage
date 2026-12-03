@@ -5,7 +5,7 @@ from datetime import timedelta
 from django.conf import settings as django_settings
 from django.core.paginator import EmptyPage, Paginator
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Q, Sum
+from django.db.models import Case, Count, IntegerField, Q, Sum, Value, When
 from django.utils import timezone
 from pgvector.django import CosineDistance
 from rest_framework import generics, status
@@ -22,6 +22,7 @@ from rest_framework.views import APIView
 from autobot_api import embeddings
 from autobot_api.models import (
     DOC_CHUNK_MAX_CHARS,
+    MENTION_KINDS,
     DocChunk,
     LLMConfig,
     Message,
@@ -39,6 +40,8 @@ from autobot_api.serializers import (
 )
 from server.rate_limiters import (
     AutobotBurstThrottle,
+    AutobotMentionBurstThrottle,
+    AutobotMentionSustainedThrottle,
     AutobotSustainedThrottle,
     DocsSearchThrottle,
 )
@@ -877,3 +880,111 @@ def docs_search(request):
         data={'results': payload},
         status_code=status.HTTP_200_OK,
     )
+
+
+# ── "@" mentions (chat composer) ───────────────────────────────────────────
+
+_MENTION_MAX_QUERY_CHARS = 64
+_MENTION_DEFAULT_LIMIT = 5
+_MENTION_MAX_LIMIT = 20
+
+
+def _mention_queryset(kind, user):
+    """(queryset, recency field) for one kind, scoped to the caller.
+
+    Servers and credentials are reached through `vault__owner`, as
+    everywhere else, so cross-vault access stays impossible.
+    """
+    if kind == 'workflow':
+        from workflows.models import Workflow
+        return Workflow.objects.filter(user=user), 'modified_at'
+    if kind == 'script':
+        from scripts.models import Script
+        return Script.objects.filter(owner=user), 'updated_at'
+    if kind == 'server':
+        from vault.models import Server
+        return Server.objects.filter(vault__owner=user), 'modified_at'
+    from vault.models import Credential
+    return Credential.objects.filter(vault__owner=user), 'modified_at'
+
+
+def _mention_rows(kind, user, query, limit):
+    """Up to `limit` rows (+ whether there are more), ids and names only.
+
+    Names that START with the query rank first, then the most recently
+    changed. No secret, host or body ever leaves here: `.values()` names
+    the only columns read.
+    """
+    qs, recency = _mention_queryset(kind, user)
+    fields = ['id', 'name']
+    if kind in ('server', 'credential'):
+        # Needed to bind them (and to tell two "root"s in two vaults apart).
+        fields += ['vault_id', 'vault__name']
+    if kind == 'server':
+        fields.append('credential_id')
+    if query:
+        qs = qs.filter(name__icontains=query).annotate(
+            _rank=Case(
+                When(name__istartswith=query, then=Value(0)),
+                default=Value(1),
+                output_field=IntegerField(),
+            ),
+        ).order_by('_rank', f'-{recency}', 'id')
+    else:
+        qs = qs.order_by(f'-{recency}', 'id')
+    rows = list(qs.values(*fields)[:limit + 1])
+    out = []
+    for row in rows[:limit]:
+        item = {'id': str(row['id']), 'name': row['name']}
+        if 'vault_id' in row:
+            item['vault_id'] = str(row['vault_id'])
+            item['vault'] = row['vault__name']
+        if row.get('credential_id'):
+            item['credential_id'] = str(row['credential_id'])
+        out.append(item)
+    return out, len(rows) > limit
+
+
+class MentionSearchView(APIView):
+    """GET /api/autobot/mentions/?q=&kind=&limit=
+
+    The chat composer's "@" picker. A search, never a full listing: each
+    kind returns at most `limit` rows (default 5, max 20) plus a `more`
+    flag, so a library of thousands costs the same as one of ten. An empty
+    `q` gives the most recently changed items. ids + names only (servers /
+    credentials also their vault id + name, servers their default
+    credential id).
+
+    Response data: {"results": {kind: [rows]}, "more": {kind: bool}}.
+    """
+
+    permission_classes = [IsAuthenticated]
+    # Typing-driven; its own scopes so it can't eat the autobot CRUD budget.
+    throttle_classes = [AutobotMentionBurstThrottle, AutobotMentionSustainedThrottle]
+
+    def get(self, request):
+        query = (request.query_params.get('q') or '').strip()
+        query = query[:_MENTION_MAX_QUERY_CHARS]
+        kind = (request.query_params.get('kind') or '').strip().lower()
+        if kind and kind not in MENTION_KINDS:
+            return api_response(
+                success=False,
+                message='Unknown kind.',
+                errors={'kind': f'Must be one of: {", ".join(MENTION_KINDS)}.'},
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            limit = int(request.query_params.get('limit') or _MENTION_DEFAULT_LIMIT)
+        except ValueError:
+            limit = _MENTION_DEFAULT_LIMIT
+        limit = max(1, min(limit, _MENTION_MAX_LIMIT))
+
+        results, more = {}, {}
+        for k in ((kind,) if kind else MENTION_KINDS):
+            results[k], more[k] = _mention_rows(k, request.user, query, limit)
+        return api_response(
+            success=True,
+            message='Mention search completed.',
+            data={'results': results, 'more': more},
+            status_code=status.HTTP_200_OK,
+        )

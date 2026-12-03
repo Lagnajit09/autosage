@@ -132,6 +132,8 @@ REST_FRAMEWORK = {
         'autobot_burst': '30/minute',
         'autobot_sustained': '500/day',
         'autobot_message_create': '60/minute',
+        'autobot_mention_burst': '120/minute',
+        'autobot_mention_sustained': '5000/day',
         'sage_burst': '60/minute',
         'sage_sustained': '3000/day',
         # Public docs-search endpoint, keyed per client IP (no auth user).
