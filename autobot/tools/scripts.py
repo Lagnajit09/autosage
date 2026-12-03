@@ -22,8 +22,55 @@ from typing import Any
 from conversation.compaction import placeholder_error
 from conversation.persistence import DjangoUnavailable, get_django_client
 from llm.tools import ToolDefinition, register_tool
+from tools._listing import clip, compact, short_time
 
 logger = logging.getLogger(__name__)
+
+
+def _list_param(param: Any) -> Any:
+    """A script parameter as the model needs it to call `run_script`.
+
+    Defaults of secret params are never stored (Django), and are dropped
+    here too should one appear — the model must never see a secret value.
+    """
+    if not isinstance(param, dict):
+        return param
+    secret = bool(param.get("secret")) or param.get("type") == "password"
+    return compact({
+        "name": param.get("name"),
+        "type": param.get("type") if param.get("type") != "string" else None,
+        "default": None if secret else param.get("default"),
+        "secret": True if secret else None,
+        "description": clip(param.get("description"), 80),
+    })
+
+
+def _list_row(script: Any) -> Any:
+    """One `list_scripts` row: id, file name, version, last change, params.
+
+    Owner fields, content type (the extension says it), size and the upload
+    time are dropped.
+    """
+    if not isinstance(script, dict):
+        return script
+    # pathname is always "scripts/<name>.<ext>" — only the extension (the
+    # language) adds anything to the name.
+    pathname = script.get("pathname")
+    ext = (
+        pathname.rsplit(".", 1)[1]
+        if isinstance(pathname, str) and "." in pathname.rsplit("/", 1)[-1]
+        else None
+    )
+    return compact({
+        "id": script.get("id"),
+        "name": script.get("name"),
+        "ext": ext,
+        "version": script.get("version"),
+        "updated": short_time(script.get("updated_at")),
+        "parameters": [
+            _list_param(p) for p in script.get("parameters") or []
+        ],
+    })
 
 _SCRIPT_LANGUAGES = [
     "python",
@@ -77,7 +124,7 @@ async def _handler_list_scripts(args: dict[str, Any], jwt: str) -> dict[str, Any
         return {"error": f"Storage unreachable: {e}"}
     if s != 200:
         return _django_error(s, body, "Failed to list scripts")
-    return {"scripts": (body or {}).get("data") or []}
+    return {"scripts": [_list_row(s) for s in (body or {}).get("data") or []]}
 
 
 async def _handler_read_script(args: dict[str, Any], jwt: str) -> dict[str, Any]:
@@ -164,9 +211,11 @@ register_tool(ToolDefinition(
     name="list_scripts",
     description=(
         "List every script owned by the current user. Returns id, name, "
-        "pathname (with extension), content_type, file_size, version, "
-        "and timestamps. Call this before `read_script` or `update_script` "
-        "when the user references a script by name rather than id."
+        "ext (file extension = language), version, last update time (UTC), "
+        "and its run-time parameters (name, type when not string, default, "
+        "secret). Empty fields are omitted. Call "
+        "this before `read_script` or `update_script` when the user "
+        "references a script by name rather than id."
     ),
     parameters_schema={
         "type": "object",

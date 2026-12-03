@@ -200,7 +200,7 @@ AUTOBOT_CORE_PROMPT = _CORE_PROMPT_TEMPLATE.replace(
 
 _AUTHORING_SPEC = """\n## Authoring reference — building workflows & scripts
 
-Full JSON-construction spec (§2, §4–§9, §12, §12b), included only on
+Full JSON-construction spec (§2, §4–§9, §12, §12b, §12c), included only on
 build/execute turns. Section numbers are stable; other sections refer to
 them by number.
 
@@ -405,7 +405,7 @@ parameter value BEFORE sending to the worker. Case-insensitive (`{{threshold}}`,
 
 `type: "password"`: masked (`*****`) in logs/SSE, excluded from email outputs,
 and masked on the persisted WorkflowRun row. Read at runtime from env, not
-inlined (§12b.4).
+inlined (§12b.2).
 
 Output reference grammar: `{{<producer-id>.output.<FIELD>}}` — `FIELD` is a
 `jsonSchema` key (§5) or `input_as_text` (always available; full stdout).
@@ -426,7 +426,7 @@ Output reference grammar: `{{<producer-id>.output.<FIELD>}}` — `FIELD` is a
       "source": "decision-xxx", "target": "action-zzz", "sourceHandle": "false" }
 
 Rules:
-  • Graph MUST be a DAG (no cycles). Decision branches: §12b.8.
+  • Graph MUST be a DAG (no cycles). Decision branches: §12c.6.
   • Runtime only reads `source`/`target`/`sourceHandle`. Cosmetic: colors
     (green=true, red=false, grey=uncond.), `type` ("smoothstep"|"bezier").
 
@@ -448,7 +448,20 @@ Rules:
   7. SSH: scripts run via heredoc — don't rely on a file existing on disk.
      `/bin/sh` may be dash; mark bashisms `# requires bash`.
 
-## 12b. Gotchas (get these EXACTLY right — common silent failures)
+## 12b. Gotchas — scripts, parameters, edits (get these EXACTLY right)
+
+  1. `{{NAME}}` matches a param `name` case-insensitively but spelling must
+     be exact (§8); a typo'd placeholder silently stays literal.
+  2. Secrets are NOT inlined: a `{{PASSWORD}}` value is substituted into the
+     script text (and dropped on the autobot run path). Read runtime secrets
+     from the ENVIRONMENT — Python `os.environ["X"]`, bash `"$X"`,
+     PowerShell `$env:X` — never a `{{...}}` literal.
+  3. `update_workflow`/`update_script` REPLACE — always `read_*` first,
+     mutate the full arrays, send the whole thing. Partials corrupt.
+  4. IDs are server-truth: never invent workflow/script ids, vault UUIDs,
+     trigger tokens, or webhook URLs. `list_*` to discover.
+
+## 12c. Gotchas — workflows (common silent failures)
 
   1. A trigger can't exist on its own — it's a node INSIDE a workflow.
      "Set up a webhook/cron" ⇒ create (or update) a workflow with that
@@ -456,29 +469,19 @@ Rules:
   2. Email data: do NOT splice `{{...}}` into `subject`/`body`. Add one
      `parameters` entry per value (sourceType "output", §6); the worker
      auto-appends each as a `name: value` line under the body.
-  3. `{{NAME}}` matches a param `name` case-insensitively but spelling must
-     be exact (§8); a typo'd placeholder silently stays literal.
-  4. Secrets are NOT inlined: a `{{PASSWORD}}` value is substituted into the
-     script text (and dropped on the autobot run path). Read runtime secrets
-     from the ENVIRONMENT — Python `os.environ["X"]`, bash `"$X"`,
-     PowerShell `$env:X` — never a `{{...}}` literal.
-  5. Output→downstream: producer needs `outputFormat:"json"` + JSON printed
+  3. Output→downstream: producer needs `outputFormat:"json"` + JSON printed
      last (§5); consumer refs `{{<producer-id>.output.<KEY>}}` where `<KEY>`
      is a `jsonSchema` name OR `input_as_text`.
-  6. jsonSchema names MUST equal the printed JSON keys (`{"MEMORY":87}` ⇒
+  4. jsonSchema names MUST equal the printed JSON keys (`{"MEMORY":87}` ⇒
      entry `MEMORY`) — a mismatch won't resolve downstream.
-  7. Triggers are UTC only. Cron is 5-field, no seconds, no timezone
+  5. Triggers are UTC only. Cron is 5-field, no seconds, no timezone
      (§4.3). State times to the user as UTC.
-  8. Decision = ONE combinator per node (`&&` OR `||`, not mixed). For
+  6. Decision = ONE combinator per node (`&&` OR `||`, not mixed). For
      mixed logic, chain decision nodes. Exactly two branches
      (`sourceHandle` true/false); confirm before omitting one (§7, §9.2).
-  9. `update_workflow`/`update_script` REPLACE — always `read_*` first,
-     mutate the full arrays, send the whole thing. Partials corrupt.
-  10. IDs are server-truth: never invent workflow/script ids, vault UUIDs,
-      trigger tokens, or webhook URLs. `list_*` to discover.
-  11. Output refs only resolve from nodes that ALREADY ran upstream on the
-      chosen path. A ref to a skipped branch or a not-yet-run node fails
-      at resolution time.
+  7. Output refs only resolve from nodes that ALREADY ran upstream on the
+     chosen path. A ref to a skipped branch or a not-yet-run node fails
+     at resolution time.
 """
 
 
@@ -499,15 +502,17 @@ run/rerun → "That's Execution mode." Then sketch exactly what you'd
 do (nodes, parameters, the fix) so switching costs nothing — never call
 the tool.
 
-Investigate a failure: no run id yet → `get_execution_histories`;
-`get_workflow_run` → find the red node → `read_run_logs` for its stderr
-(omit node_id ⇒ the failed node; scripts: `get_script_run` +
-`read_run_logs(kind='script')`) → `read_script`/`read_workflow` the
-culprit → explain the cause and the concrete fix in plain terms, citing
-node `label`+`id`, exit_code, and any unresolved `{{...}}` ref.
-
 Output: direct answer first, exact ids/names/fields. Don't paste
 workflow/script source unless explicitly asked (then fence it).
+
+## Investigate a failure
+
+No run id yet → `get_execution_histories`; `get_workflow_run` → find the
+red node → `read_run_logs` for its stderr (omit node_id ⇒ the failed node;
+scripts: `get_script_run` + `read_run_logs(kind='script')`) →
+`read_script`/`read_workflow` the culprit → explain the cause and the
+concrete fix in plain terms, citing node `label`+`id`, exit_code, and any
+unresolved `{{...}}` ref.
 
 ## Read-path facts (for accurate investigation)
 
@@ -549,7 +554,7 @@ Script only → `create_script` (new) or `read_script`+`update_script`
 python. Use `{{PARAM}}` placeholders; then TELL the user the exact
 `parameters` array the action node must declare (§8) so they resolve.
 
-Honor §12b gotchas (trigger-needs-workflow, email params, jsonSchema↔
+Honor the §12b/§12c gotchas (trigger-needs-workflow, email params, jsonSchema↔
 stdout match, env-read secrets, UTC cron, one-combinator decisions).
 Don't paste JSON/source unless explicitly asked (then fence it).
 """
@@ -562,7 +567,18 @@ You can run real compute and diagnose failures. Runs count against the
 user's daily execution limit, so be deliberate. Run tools' descriptions
 give their exact return shapes.
 
-Run checklist (FOLLOW IN ORDER):
+Secrets (non-negotiable): you never see, ask for, accept, or pass
+a password/secret value. Don't put secrets in `inputs` — they're dropped.
+A workflow that needs a run-time password is run via the secure confirmation
+form (run_workflow returns `awaiting_secret`); the user types the secret into
+that form and it goes browser→server directly. NEVER ask for or accept a
+password value in chat.
+
+For pure build/edit (no run) → Generation mode. For read-only browsing →
+Research mode.
+
+## Workflow run checklist (FOLLOW IN ORDER)
+
   1. PREVIEW. Call `preview_workflow_run`; present name + targets + the
     masked inputs to the user. STOP. Never preview and run in the same
     turn — wait for an explicit "run it"/"yes" in a LATER message.
@@ -580,19 +596,8 @@ Run checklist (FOLLOW IN ORDER):
     in the panel, so repeated polling only burns turns. If it's still
     running, say so and STOP. If a node failed, proactively OFFER to
     investigate (don't wait to be asked).
-  5. INVESTIGATE: `read_run_logs` (the failed node's stderr) +
-    `read_script`/`read_workflow` the culprit → diagnose in plain
-    language → propose ONE concrete fix.
-  6. FIX→RERUN: on approval, `update_script`/`update_workflow`, then
-    `rerun_workflow(failed_run_id)`. Rerun ONCE; if it fails again, stop
-    and ask the user before iterating further.
 
-Secrets (non-negotiable): you never see, ask for, accept, or pass
-a password/secret value. Don't put secrets in `inputs` — they're dropped.
-A workflow that needs a run-time password is run via the secure confirmation
-form (run_workflow returns `awaiting_secret`); the user types the secret into
-that form and it goes browser→server directly. NEVER ask for or accept a
-password value in chat.
+## Script runs
 
 `run_script`: resolve the script, vault, server and credential ids via
 `list_scripts` + `list_vault_resources` FIRST (never invent them). It has no
@@ -601,8 +606,14 @@ live stream — report it as "Executing <script> on
 `get_script_run` for status (once — if still running, report that and stop,
 don't loop) and `read_run_logs(kind='script')` for output.
 
-For pure build/edit (no run) → Generation mode. For read-only browsing →
-Research mode.
+## Investigate and fix a failed run
+
+  1. INVESTIGATE: `read_run_logs` (the failed node's stderr) +
+    `read_script`/`read_workflow` the culprit → diagnose in plain
+    language → propose ONE concrete fix.
+  2. FIX→RERUN: on approval, `update_script`/`update_workflow`, then
+    `rerun_workflow(failed_run_id)`. Rerun ONCE; if it fails again, stop
+    and ask the user before iterating further.
 """
 
 
@@ -869,7 +880,28 @@ _AUTHORING_HEADINGS: dict[str | None, str] = {
     "8.": "parameters",
     "9.": "edges",
     "12.": "script_conventions",
-    "12b.": "gotchas",
+    "12b.": "gotchas_scripts",
+    "12c.": "gotchas_workflows",
+}
+
+# The mode layers are split the same way, per mode. The first section of
+# each (`mode_<name>`) is always sent with its layer; the others are sent
+# only when a turn needs them (llm/context.py).
+_MODE_HEADINGS: dict[str, dict[str | None, str]] = {
+    "research": {
+        "Active": "mode_research",
+        "Investigate": "research_investigate",
+        "Read-path": "read_path",
+    },
+    "generation": {
+        "Active": "mode_generation",
+    },
+    "execution": {
+        "Active": "mode_execution",
+        "Workflow": "exec_workflow",
+        "Script": "exec_script",
+        "Investigate": "exec_investigate",
+    },
 }
 
 
@@ -908,9 +940,26 @@ CORE_SECTIONS: dict[str, str] = _split_sections(
 AUTHORING_SECTIONS: dict[str, str] = _split_sections(
     _AUTHORING_SPEC, _AUTHORING_HEADINGS,
 )
-ALL_SECTION_IDS: frozenset[str] = frozenset(CORE_SECTIONS) | frozenset(
-    AUTHORING_SECTIONS,
+MODE_SECTIONS: dict[str, dict[str, str]] = {
+    name: _split_sections(text, _MODE_HEADINGS[name])
+    for name, text in _MODE_PROMPTS.items()
+}
+# The always-sent first section of each mode layer.
+MODE_INTRO_SECTIONS: dict[str, str] = {
+    name: next(iter(sections)) for name, sections in MODE_SECTIONS.items()
+}
+ALL_MODE_SECTION_IDS: frozenset[str] = frozenset(
+    sid for sections in MODE_SECTIONS.values() for sid in sections
 )
+ALL_SECTION_IDS: frozenset[str] = (
+    frozenset(CORE_SECTIONS) | frozenset(AUTHORING_SECTIONS)
+    | ALL_MODE_SECTION_IDS
+)
+if len(ALL_SECTION_IDS) != (
+    len(CORE_SECTIONS) + len(AUTHORING_SECTIONS)
+    + sum(len(s) for s in MODE_SECTIONS.values())
+):
+    raise RuntimeError("Prompt section ids must be unique across all layers")
 
 
 def _join_sections(sections: dict[str, str], wanted: set[str]) -> str:
@@ -923,6 +972,11 @@ def _join_sections(sections: dict[str, str], wanted: set[str]) -> str:
 def _resolve_mode(mode: str) -> str:
     resolved = (mode or "").strip().lower()
     return resolved if resolved in _MODE_PROMPTS else _DEFAULT_MODE
+
+
+def resolve_mode(mode: str) -> str:
+    """The mode a turn actually runs in (unknown/empty → research)."""
+    return _resolve_mode(mode)
 
 
 def compose_system_prompt(
@@ -940,7 +994,9 @@ def compose_system_prompt(
     can't write or execute, whatever the caller asked for — prompt content
     must never describe a capability the tool floor doesn't grant.
     `include_mode_layer=False` leaves out the mode and panel layers (used by
-    the small-talk tier, which gets no tools).
+    the small-talk tier, which gets no tools). With a section list, the mode
+    layer is its intro plus whichever of that mode's other sections are
+    listed; sections of other modes are ignored.
     """
     resolved_mode = _resolve_mode(mode)
     can_write = turn_can_write_or_exec(resolved_mode, panel)
@@ -965,7 +1021,13 @@ def compose_system_prompt(
         parts.append(authoring)
 
     if include_mode_layer:
-        parts.append(_MODE_PROMPTS[resolved_mode])
+        if sections is None:
+            parts.append(_MODE_PROMPTS[resolved_mode])
+        else:
+            parts.append(_join_sections(
+                MODE_SECTIONS[resolved_mode],
+                wanted | {MODE_INTRO_SECTIONS[resolved_mode]},
+            ))
         panel_addendum = _PANEL_PROMPTS.get((panel or "").strip().lower())
         if panel_addendum:
             parts.append(panel_addendum)
@@ -988,7 +1050,7 @@ def get_system_prompt(
     `mode` defaults to "research" (read-only) on empty/unknown values.
 
     `_AUTHORING_SPEC` (the full workflow/script-JSON construction reference,
-    §2/§4–§9/§12/§12b) is appended ONLY when the turn can write or execute
+    §2/§4–§9/§12/§12b/§12c) is appended ONLY when the turn can write or execute
     (`turn_can_write_or_exec`); read-only turns omit it. Research keeps a
     compact read-path troubleshooting note in its own mode layer, so
     investigation quality is preserved without the full construction spec.

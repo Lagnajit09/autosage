@@ -184,8 +184,12 @@ class AutobotSettings(BaseSettings):
     #   chat      — pure small talk gets only the hard rules (~900 tokens)
     #   script    — a script-only build gets the script half of the
     #               authoring spec
+    #   workflow  — a workflow build gets the email / decision node guides
+    #               only when it uses (or recently touched) those nodes
     #   reference — node-type / vault / run reference sections only when the
     #               message, panel or recent tools call for them
+    #   mode      — the execution / research layer sends only the parts the
+    #               turn needs (workflow runs, script runs, investigation)
     AUTOBOT_DYNAMIC_TIERS: str = "chat"
 
     # Comma-separated origins permitted to call autobot from the browser.

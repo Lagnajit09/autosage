@@ -4,7 +4,7 @@ A `create_workflow` / `update_workflow` call carries the whole graph in its
 arguments and a `create_script` / `update_script` call the whole source. Kept
 verbatim in history, every later turn re-sends that payload, even though the
 model must re-read the current version before touching it again (gotcha
-§12b.9). So in turns older than the last `keep_turns`, large payload fields
+§12b.3). So in turns older than the last `keep_turns`, large payload fields
 are replaced by an OUTLINE: node ids/types/labels, the edge list, or the
 script's size. Ids and names stay, so the model still knows what it built and
 where to look.

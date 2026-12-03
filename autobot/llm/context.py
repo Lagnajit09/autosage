@@ -8,16 +8,21 @@
   • on — the narrowings enabled in `AUTOBOT_DYNAMIC_TIERS` are sent
     (`narrow_selection`); anything not enabled is put back, so each kind of
     narrowing rolls out on its own. routers/chat.py switches a turn back to
-    the full prompt the moment the model reaches for a tool whose section
-    was left out.
+    the full prompt the moment the model reaches for something whose
+    section was left out.
 
-Rules are deterministic (no LLM call, no I/O) and conservative: when the
-intent is unclear, a turn that can build gets the whole authoring spec, as
-it does today. Two tiers:
+The prompt's sections are grouped into named MODULES (`MODULES`), each with
+the modules it depends on — a workflow build always brings the vault and
+node-type reference, a script run the vault and runs reference. The router
+picks modules from deterministic signals (no LLM call, no I/O); a turn gets
+the sections of the picked modules and everything they require.
+
+Rules are conservative: when the intent is unclear, a turn gets what it gets
+today (a write-capable turn the whole authoring spec, an execution turn the
+whole execution layer). Two tiers:
   • "chat" — pure small talk ("hey", "thanks"): only the always-on sections
     (identity, scope, integrity, safety, style), no mode layer, no tools.
-  • "full" — everything else: core sections picked by signal + the mode and
-    panel layers + authoring (when the turn can write).
+  • "full" — everything else: modules picked by signal.
 
 Security invariant: selection only ever NARROWS what the prompt carries.
 Tool access is still decided by the mode∩panel floor in routers/chat.py, and
@@ -28,14 +33,19 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
 from llm.prompts import (
+    ALL_MODE_SECTION_IDS,
+    ALL_SECTION_IDS,
     AUTHORING_SECTIONS,
     CORE_SECTIONS,
+    MODE_SECTIONS,
     compose_system_prompt,
+    resolve_mode,
     turn_can_write_or_exec,
 )
 from settings import get_settings
@@ -49,17 +59,100 @@ TIER_FULL = "full"
 ALWAYS_SECTIONS: tuple[str, ...] = (
     "identity", "scope", "integrity", "safety", "style",
 )
-# Added on every full-tier turn (cheap, broadly useful).
-_FULL_BASE_SECTIONS: tuple[str, ...] = ("platform", "tools")
 
-# A script-only build needs these from the authoring spec, not the
-# workflow-JSON sections.
-_SCRIPT_AUTHORING_SECTIONS: tuple[str, ...] = (
-    "authoring_intro", "parameters", "script_conventions", "gotchas",
-)
+# How many earlier user turns count as "recent" for sticky signals. A module
+# is added the moment it's needed but dropped only after this many turns
+# without it, so sections don't flip on and off (each flip re-sends the
+# whole history uncached on providers with prefix caching).
+_STICKY_TURNS = 3
 
-# How many earlier user turns count as "recent" for sticky signals.
-_STICKY_TURNS = 2
+
+# ── Modules ─────────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Module:
+    sections: tuple[str, ...]
+    requires: tuple[str, ...] = ()
+
+
+# Order is canonical (used for logs). Mode-layer sections of other modes are
+# harmless: a turn only ever gets its own mode's sections.
+MODULES: dict[str, Module] = {
+    # Identity + hard rules — the whole chat tier.
+    "base": Module(ALWAYS_SECTIONS),
+    # Every full-tier turn: platform overview, tool rules, the mode's intro.
+    "core": Module(
+        ("platform", "tools",
+         "mode_research", "mode_generation", "mode_execution"),
+        requires=("base",),
+    ),
+    # Reading workflows: node types (+ research's read-path facts).
+    "workflow.read": Module(("node_types", "read_path")),
+    "vault": Module(("vault",)),
+    "runs": Module(("runs",)),
+    # Shared by every build: parameters/templating + script/edit gotchas.
+    "params": Module(("authoring_intro", "parameters", "gotchas_scripts")),
+    "script.build": Module(("script_conventions",), requires=("params",)),
+    "workflow.build": Module(
+        ("workflow_shape", "triggers", "script_node", "edges",
+         "gotchas_workflows"),
+        # A workflow build usually writes its scripts too.
+        requires=("workflow.read", "vault", "script.build"),
+    ),
+    "workflow.email": Module(("email_node",), requires=("workflow.build",)),
+    "workflow.decision": Module(
+        ("decision_node",), requires=("workflow.build",),
+    ),
+    # Execution mode.
+    "exec.workflow": Module(
+        ("exec_workflow",), requires=("workflow.read", "vault", "runs"),
+    ),
+    "exec.script": Module(("exec_script",), requires=("vault", "runs")),
+    # Failure investigation (research or execution flavour).
+    "investigate": Module(
+        ("research_investigate", "exec_investigate"),
+        requires=("runs", "workflow.read"),
+    ),
+}
+
+
+def _check_modules() -> None:
+    """Every section belongs to a module and every module names real ones —
+    a new prompt section can't silently fall out of routing."""
+    named = {s for m in MODULES.values() for s in m.sections}
+    unknown = named - ALL_SECTION_IDS
+    orphans = ALL_SECTION_IDS - named
+    bad_reqs = {r for m in MODULES.values() for r in m.requires} - set(MODULES)
+    if unknown or orphans or bad_reqs:
+        raise RuntimeError(
+            f"Context modules out of sync with prompt sections: "
+            f"unknown={sorted(unknown)} orphans={sorted(orphans)} "
+            f"bad_requires={sorted(bad_reqs)}"
+        )
+
+
+_check_modules()
+
+
+def expand_modules(names: Iterable[str]) -> tuple[str, ...]:
+    """`names` plus everything they require, in canonical order."""
+    seen: set[str] = set()
+    stack = list(names)
+    while stack:
+        name = stack.pop()
+        if name in seen:
+            continue
+        if name not in MODULES:
+            raise ValueError(f"Unknown context module: {name!r}")
+        seen.add(name)
+        stack.extend(MODULES[name].requires)
+    return tuple(m for m in MODULES if m in seen)
+
+
+def module_sections(names: Iterable[str]) -> frozenset[str]:
+    return frozenset(
+        s for m in expand_modules(names) for s in MODULES[m].sections
+    )
 
 
 @dataclass(frozen=True)
@@ -67,10 +160,14 @@ class ContextSelection:
     tier: str
     sections: tuple[str, ...]
     include_mode_layer: bool
-    # Why: intent signals from the message, panel and recent history. Coarse
-    # ones drive selection; fine ones (email, schedule, …) are logged only,
-    # to tune finer selection later.
+    # Why: intent signals from the message, panel and recent history.
     signals: tuple[str, ...]
+    # The router's module pick (expanded), for logs.
+    modules: tuple[str, ...] = ()
+    # The surface the selection was made for — decides which sections exist
+    # at all (`full_sections`), so misses only count real omissions.
+    mode: str = ""
+    panel: str = ""
 
     @property
     def advertises_tools(self) -> bool:
@@ -79,6 +176,7 @@ class ContextSelection:
 
 # ── Signals ─────────────────────────────────────────────────────────────────
 
+# Coarse signals drive which modules a turn gets.
 _COARSE_PATTERNS: dict[str, re.Pattern[str]] = {
     "workflow": re.compile(
         r"\b(workflows?|nodes?|triggers?|webhooks?|cron\w*|schedul\w*|"
@@ -99,7 +197,10 @@ _COARSE_PATTERNS: dict[str, re.Pattern[str]] = {
         r"passwords?|secrets?)\b"
     ),
 }
+_COARSE: frozenset[str] = frozenset(_COARSE_PATTERNS)
 
+# Fine signals: email / decision / investigate pick optional modules; the
+# rest are logged only.
 _FINE_PATTERNS: dict[str, re.Pattern[str]] = {
     "email": re.compile(r"\b(e-?mails?|smtp|mail|notify|notification)\b"),
     "schedule": re.compile(
@@ -110,6 +211,17 @@ _FINE_PATTERNS: dict[str, re.Pattern[str]] = {
         r"\b(if|else|decisions?|branch\w*|conditions?|thresholds?)\b"
     ),
     "params": re.compile(r"\b(param\w*|inputs?|variables?)\b|\{\{"),
+    "investigate": re.compile(
+        r"\b(fail\w*|errors?|broke\w*|broken|crash\w*|why|logs?|stderr|"
+        r"stdout|exit\s*codes?|debug\w*|investigat\w*|diagnos\w*|fix\w*|"
+        r"wrong|issues?|problems?)\b"
+    ),
+    # Asks to create or change something (vs. only run / look).
+    "build": re.compile(
+        r"\b(create\w*|build\w*|make|write|add\w*|edit\w*|updat\w*|chang\w*|"
+        r"modif\w*|fix\w*|generat\w*|new|renam\w*|remov\w*|delet\w*|"
+        r"set\s*up|setup|convert\w*|turn\s+it\s+into)\b"
+    ),
 }
 
 _PANEL_SIGNALS: dict[str, str] = {
@@ -117,29 +229,63 @@ _PANEL_SIGNALS: dict[str, str] = {
     "workflow_builder": "workflow",
 }
 
-# Tool called in recent history → coarse signal it implies (sticky context:
-# "now add an email step" right after a workflow build).
+# Tool called in recent history → signals it implies (sticky context: "now
+# add an email step" right after a workflow build, "yes" after an offer to
+# investigate a failed run).
 _TOOL_SIGNALS: dict[str, tuple[str, ...]] = {
     "list_workflows": ("workflow",),
     "read_workflow": ("workflow",),
-    "create_workflow": ("workflow",),
-    "update_workflow": ("workflow",),
+    "create_workflow": ("workflow", "build"),
+    "update_workflow": ("workflow", "build"),
     "preview_workflow_run": ("workflow", "run"),
-    "run_workflow": ("workflow", "run"),
-    "rerun_workflow": ("workflow", "run"),
+    "run_workflow": ("workflow", "run", "investigate"),
+    "rerun_workflow": ("workflow", "run", "investigate"),
     "list_scripts": ("script",),
     "read_script": ("script",),
-    "create_script": ("script",),
-    "update_script": ("script",),
-    "run_script": ("script", "run", "vault"),
+    "create_script": ("script", "build"),
+    "update_script": ("script", "build"),
+    "run_script": ("script", "run", "vault", "investigate"),
     "get_execution_histories": ("run",),
-    "get_workflow_run": ("run",),
-    "get_script_run": ("run",),
-    "read_run_logs": ("run",),
+    "get_workflow_run": ("run", "investigate"),
+    "get_script_run": ("run", "investigate"),
+    "read_run_logs": ("run", "investigate"),
     "list_vault_resources": ("vault",),
 }
 
 _CONTEXT_BLOCK_RE = re.compile(r"<context>.*?</context>", re.DOTALL)
+
+# Workflow node kinds that have their own prompt section. Matched on raw
+# JSON text (tool arguments, tool results), escaped or not: an action
+# node's `"type": "email"`, a decision node's `"type": "decision"`.
+_NODE_KIND_RES: dict[str, re.Pattern[str]] = {
+    kind: re.compile(rf'\\?"type\\?"\s*:\s*\\?"{kind}\\?"')
+    for kind in ("email", "decision")
+}
+_WORKFLOW_WRITE_TOOLS: frozenset[str] = frozenset({
+    "create_workflow", "update_workflow",
+})
+
+
+def workflow_node_kinds(text: str) -> frozenset[str]:
+    """Email / decision nodes present in a workflow JSON text."""
+    if not text:
+        return frozenset()
+    return frozenset(k for k, rx in _NODE_KIND_RES.items() if rx.search(text))
+
+
+def write_call_node_kinds(tool_calls: list[Any]) -> frozenset[str]:
+    """Node kinds a round's create/update_workflow calls are writing."""
+    kinds: set[str] = set()
+    for tc in tool_calls or []:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") or {}
+        if fn.get("name") in _WORKFLOW_WRITE_TOOLS:
+            args = fn.get("arguments")
+            kinds |= workflow_node_kinds(
+                args if isinstance(args, str) else repr(args)
+            )
+    return frozenset(kinds)
 
 
 def _tool_names(message: dict[str, Any]) -> list[str]:
@@ -152,18 +298,39 @@ def _tool_names(message: dict[str, Any]) -> list[str]:
     return names
 
 
-def _recent_tool_names(history: list[dict[str, Any]]) -> list[str]:
-    """Tool names called in the last `_STICKY_TURNS` user turns of history."""
-    names: list[str] = []
+def _recent_messages(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Messages from the last `_STICKY_TURNS` user turns of history."""
+    out: list[dict[str, Any]] = []
     user_turns = 0
     for m in reversed(history):
         if m.get("role") == "user":
             user_turns += 1
             if user_turns > _STICKY_TURNS:
                 break
-        elif m.get("role") == "assistant":
+        out.append(m)
+    return out
+
+
+def _recent_tool_names(history: list[dict[str, Any]]) -> list[str]:
+    names: list[str] = []
+    for m in _recent_messages(history):
+        if m.get("role") == "assistant":
             names.extend(_tool_names(m))
     return names
+
+
+def _recent_node_kinds(history: list[dict[str, Any]]) -> frozenset[str]:
+    """Email / decision nodes the recent turns read or wrote — the turn
+    after "show me my workflow" may well edit those nodes."""
+    kinds: set[str] = set()
+    for m in _recent_messages(history):
+        if m.get("role") == "tool":
+            content = m.get("content")
+            if isinstance(content, str):
+                kinds |= workflow_node_kinds(content)
+        elif m.get("role") == "assistant":
+            kinds |= write_call_node_kinds(m.get("tool_calls") or [])
+    return frozenset(kinds)
 
 
 def detect_signals(
@@ -183,6 +350,7 @@ def detect_signals(
         found.add(panel_signal)
     for tool in _recent_tool_names(history or []):
         found.update(_TOOL_SIGNALS.get(tool, ()))
+    found |= _recent_node_kinds(history or [])
     return tuple(sorted(found))
 
 
@@ -241,6 +409,77 @@ def is_small_talk(message: str) -> bool:
 
 # ── Selection ───────────────────────────────────────────────────────────────
 
+def is_run_only(signals: Iterable[str], *, mode: str = "") -> bool:
+    """An execution turn that only runs / watches something.
+
+    It gets no authoring spec: nothing in it builds or changes, and a fix
+    later in the turn escalates before the write runs. Unclear turns ("yes",
+    "go on") don't count — they keep everything.
+    """
+    has = set(signals)
+    return (
+        resolve_mode(mode) == "execution"
+        and bool(has & _COARSE)
+        and not has & {"build", "investigate"}
+    )
+
+
+def route_modules(
+    signals: Iterable[str], *, mode: str = "", panel: str = "",
+    run_only_rule: bool = True,
+) -> tuple[str, ...]:
+    """Modules a full-tier turn needs, from its signals. Pure function.
+
+    `run_only_rule=False` gives the pick without the execution run-only cut
+    (what a disabled "mode" narrowing puts back).
+    """
+    has = set(signals)
+    resolved = resolve_mode(mode)
+    can_write = turn_can_write_or_exec(mode, panel)
+    if run_only_rule and is_run_only(has, mode=mode):
+        can_write = False
+    picked = {"base", "core"}
+
+    if has & {"workflow", "run"} or can_write:
+        picked.add("workflow.read")
+    if has & {"vault", "run"} or can_write:
+        picked.add("vault")
+    if "run" in has or resolved == "execution":
+        picked.add("runs")
+
+    if can_write:
+        script_only = (
+            ("script" in has and "workflow" not in has)
+            or (panel or "").strip().lower() == "script_editor"
+        )
+        if script_only:
+            picked.add("script.build")
+        else:
+            # Workflow intent OR unclear intent: the workflow spec. The
+            # email / decision node guides only when they're signalled —
+            # or when it isn't even clear this is about a workflow.
+            picked.add("workflow.build")
+            explicit = "workflow" in has
+            if "email" in has or not explicit:
+                picked.add("workflow.email")
+            if "decision" in has or not explicit:
+                picked.add("workflow.decision")
+
+    if resolved == "execution":
+        wf, sc = "workflow" in has, "script" in has
+        if wf or not sc:
+            picked.add("exec.workflow")
+        if sc or not wf:
+            picked.add("exec.script")
+    # Not on unclear turns: "yes" after an offer to investigate carries the
+    # signal from the run tools in history, and a read_run_logs call the
+    # prompt didn't cover escalates (reads aren't held back).
+    if resolved in ("execution", "research") and "investigate" in has:
+        picked.add("investigate")
+
+    return expand_modules(picked)
+
+
 def select_context(
     message: str,
     *,
@@ -257,44 +496,33 @@ def select_context(
             sections=ALWAYS_SECTIONS,
             include_mode_layer=False,
             signals=signals,
+            modules=("base",),
+            mode=mode,
+            panel=panel,
         )
 
-    has = set(signals)
-    resolved_mode = (mode or "").strip().lower()
-    can_write = turn_can_write_or_exec(mode, panel)
-
-    wanted = set(ALWAYS_SECTIONS) | set(_FULL_BASE_SECTIONS)
-    if has & {"workflow", "run"} or can_write:
-        wanted.add("node_types")
-    if has & {"vault", "run"} or can_write:
-        wanted.add("vault")
-    if "run" in has or resolved_mode == "execution":
-        wanted.add("runs")
-
-    if can_write:
-        script_only = (
-            ("script" in has and "workflow" not in has)
-            or (panel or "").strip().lower() == "script_editor"
-        )
-        if script_only:
-            wanted.update(_SCRIPT_AUTHORING_SECTIONS)
-        else:
-            # Workflow intent OR unclear intent: when in doubt, send it all.
-            wanted.update(AUTHORING_SECTIONS)
-
+    modules = route_modules(signals, mode=mode, panel=panel)
+    wanted = set(module_sections(modules)) & full_sections(mode, panel)
     return ContextSelection(
         tier=TIER_FULL,
         sections=_ordered(wanted),
         include_mode_layer=True,
         signals=signals,
+        modules=modules,
+        mode=mode,
+        panel=panel,
     )
 
 
-_SECTION_ORDER: tuple[str, ...] = tuple(CORE_SECTIONS) + tuple(AUTHORING_SECTIONS)
+_SECTION_ORDER: tuple[str, ...] = (
+    tuple(CORE_SECTIONS) + tuple(AUTHORING_SECTIONS)
+    + tuple(sid for sections in MODE_SECTIONS.values() for sid in sections)
+)
 
 
-def _ordered(wanted: set[str]) -> tuple[str, ...]:
+def _ordered(wanted: Iterable[str]) -> tuple[str, ...]:
     """Canonical (prompt-text) order, so equal selections give equal bytes."""
+    wanted = set(wanted)
     return tuple(s for s in _SECTION_ORDER if s in wanted)
 
 
@@ -314,44 +542,75 @@ def build_prompt(
     )
 
 
+def full_sections(mode: str = "", panel: str = "") -> frozenset[str]:
+    """Every section the full prompt carries for this mode/panel."""
+    wanted = set(CORE_SECTIONS) | set(MODE_SECTIONS[resolve_mode(mode)])
+    if turn_can_write_or_exec(mode, panel):
+        wanted |= set(AUTHORING_SECTIONS)
+    return frozenset(wanted)
+
+
 # ── Misses ──────────────────────────────────────────────────────────────────
 
-_SECTION_NEEDS: tuple[tuple[frozenset[str], str, str], ...] = (
-    # (tools that need it, section, miss label)
+_SECTION_NEEDS: tuple[tuple[frozenset[str], tuple[str, ...], str], ...] = (
+    # (tools that need it, sections — whichever exist in the mode, label)
     (frozenset({"create_workflow", "update_workflow"}),
-     "workflow_shape", "workflow_spec"),
+     ("workflow_shape",), "workflow_spec"),
     (frozenset({"create_script", "update_script"}),
-     "script_conventions", "script_spec"),
+     ("script_conventions",), "script_spec"),
     (frozenset({"get_execution_histories", "get_workflow_run",
                 "get_script_run", "read_run_logs"}),
-     "runs", "runs_ref"),
+     ("runs",), "runs_ref"),
     (frozenset({"list_vault_resources", "run_script"}),
-     "vault", "vault_ref"),
+     ("vault",), "vault_ref"),
     (frozenset({"list_workflows", "read_workflow", "preview_workflow_run",
                 "run_workflow", "rerun_workflow"}),
-     "node_types", "node_types"),
+     ("node_types",), "node_types"),
+    (frozenset({"preview_workflow_run", "run_workflow", "rerun_workflow"}),
+     ("exec_workflow",), "exec_workflow"),
+    (frozenset({"run_script"}), ("exec_script",), "exec_script"),
+    (frozenset({"read_run_logs"}),
+     ("exec_investigate", "research_investigate"), "investigate"),
 )
+
+# Workflow node kind written or read → the section that describes it.
+_NODE_KIND_NEEDS: dict[str, tuple[str, str]] = {
+    "email": ("email_node", "email_node"),
+    "decision": ("decision_node", "decision_node"),
+}
 
 
 def context_misses(
-    selection: ContextSelection, tools_called: list[str] | tuple[str, ...],
+    selection: ContextSelection,
+    tools_called: list[str] | tuple[str, ...],
+    *,
+    node_kinds: Iterable[str] = (),
 ) -> tuple[str, ...]:
     """Where the selection left out something the model went on to use.
 
-    Approximate by design: a tool call is the visible evidence a turn needed
-    a section. Logged in shadow mode to tune the rules before switching on.
+    Approximate by design: a tool call — or an email / decision node in a
+    workflow the model wrote or read — is the visible evidence a turn needed
+    a section. Only sections that exist for the turn's mode/panel count.
     """
     called = set(tools_called)
-    if not called:
+    kinds = set(node_kinds)
+    if not called and not kinds:
         return ()
     if selection.tier == TIER_CHAT:
-        return ("chat_tier_called_tools",)
-    sections = set(selection.sections)
+        return ("chat_tier_called_tools",) if called else ()
+    have = set(selection.sections)
+    full = full_sections(selection.mode, selection.panel)
     misses = [
         label
-        for tools, section, label in _SECTION_NEEDS
-        if called & tools and section not in sections
+        for tools, sections, label in _SECTION_NEEDS
+        if called & tools
+        and any(s in full and s not in have for s in sections)
     ]
+    misses.extend(
+        label
+        for kind, (section, label) in _NODE_KIND_NEEDS.items()
+        if kind in kinds and section in full and section not in have
+    )
     return tuple(misses)
 
 
@@ -359,21 +618,22 @@ def context_misses(
 
 # Independently switchable narrowings (`AUTOBOT_DYNAMIC_TIERS`).
 NARROW_CHAT = "chat"            # small talk → hard rules only
-NARROW_SCRIPT = "script"        # script-only build → script half of authoring
+NARROW_SCRIPT = "script"        # script-only build → no workflow spec
+NARROW_WORKFLOW = "workflow"    # email / decision node guides only when needed
 NARROW_REFERENCE = "reference"  # node_types / vault / runs only when signalled
+NARROW_MODE = "mode"            # execution / research layer: only needed parts
 NARROWINGS: frozenset[str] = frozenset({
-    NARROW_CHAT, NARROW_SCRIPT, NARROW_REFERENCE,
+    NARROW_CHAT, NARROW_SCRIPT, NARROW_WORKFLOW, NARROW_REFERENCE,
+    NARROW_MODE,
 })
 
 _REFERENCE_SECTIONS: frozenset[str] = frozenset({"node_types", "vault", "runs"})
-
-
-def full_sections(mode: str = "", panel: str = "") -> frozenset[str]:
-    """Every section the full prompt carries for this mode/panel."""
-    wanted = set(CORE_SECTIONS)
-    if turn_can_write_or_exec(mode, panel):
-        wanted |= set(AUTHORING_SECTIONS)
-    return frozenset(wanted)
+_NODE_GUIDE_SECTIONS: frozenset[str] = frozenset({
+    "email_node", "decision_node",
+})
+_MODE_EXTRA_SECTIONS: frozenset[str] = ALL_MODE_SECTION_IDS - frozenset(
+    {"mode_research", "mode_generation", "mode_execution"}
+)
 
 
 def narrow_selection(
@@ -394,10 +654,25 @@ def narrow_selection(
 
     full = full_sections(mode, panel)
     wanted = set(selection.sections)
+    if NARROW_MODE not in enabled:
+        wanted |= _MODE_EXTRA_SECTIONS
+        if is_run_only(selection.signals, mode=mode):
+            # Put back what the run-only cut removed (the authoring spec as
+            # the other narrowings would shape it).
+            wanted |= module_sections(route_modules(
+                selection.signals, mode=mode, panel=panel,
+                run_only_rule=False,
+            ))
     if NARROW_REFERENCE not in enabled:
         wanted |= _REFERENCE_SECTIONS
     if NARROW_SCRIPT not in enabled and wanted & set(AUTHORING_SECTIONS):
-        wanted |= set(AUTHORING_SECTIONS)
+        # The whole spec, except node guides the "workflow" narrowing drops.
+        restore = set(AUTHORING_SECTIONS)
+        if NARROW_WORKFLOW in enabled:
+            restore -= _NODE_GUIDE_SECTIONS
+        wanted |= restore
+    if NARROW_WORKFLOW not in enabled and "workflow_shape" in wanted:
+        wanted |= _NODE_GUIDE_SECTIONS
     wanted &= full
     if wanted >= full:
         return None
@@ -406,6 +681,9 @@ def narrow_selection(
         sections=_ordered(wanted),
         include_mode_layer=True,
         signals=selection.signals,
+        modules=selection.modules,
+        mode=selection.mode,
+        panel=selection.panel,
     )
 
 

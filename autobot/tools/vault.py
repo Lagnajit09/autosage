@@ -19,6 +19,7 @@ from typing import Any
 
 from conversation.persistence import DjangoUnavailable, get_django_client
 from llm.tools import ToolDefinition, register_tool
+from tools._listing import clip, compact
 
 logger = logging.getLogger(__name__)
 
@@ -79,15 +80,17 @@ async def _handler_list_vault_resources(
                 entry["credential_id"] = cred_details.get("id")
             else:
                 entry["credential_id"] = srv.get("credential")
-            servers_out.append(entry)
+            servers_out.append(compact(entry))
 
         credentials_out = []
         for c in v.get("credentials") or []:
             if not isinstance(c, dict):
                 continue
-            credentials_out.append(_pick(c, _CREDENTIAL_FIELDS))
+            credentials_out.append(compact(_pick(c, _CREDENTIAL_FIELDS)))
 
-        vault_entry = _pick(v, _VAULT_FIELDS)
+        vault_entry = compact(_pick(v, _VAULT_FIELDS))
+        if "description" in vault_entry:
+            vault_entry["description"] = clip(vault_entry["description"])
         vault_entry["servers"] = servers_out
         vault_entry["credentials"] = credentials_out
         vaults_out.append(vault_entry)

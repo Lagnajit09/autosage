@@ -60,6 +60,8 @@ from llm.context import (
     history_has_tool_traffic,
     narrow_selection,
     select_context,
+    workflow_node_kinds,
+    write_call_node_kinds,
 )
 from llm.prompts import (
     get_mode_allowed_tools,
@@ -358,12 +360,20 @@ def _plan_context(
 
 
 def _escalation_misses(
-    plan: _ContextPlan | None, tool_names: list[str],
+    plan: _ContextPlan | None,
+    tool_names: list[str],
+    node_kinds: frozenset[str] = frozenset(),
 ) -> tuple[str, ...]:
-    """Why a narrowed turn must switch to the full prompt (empty = it needn't)."""
-    if plan is None or plan.selection is None or not tool_names:
+    """Why a narrowed turn must switch to the full prompt (empty = it needn't).
+
+    `node_kinds`: email / decision nodes in a workflow the model is writing
+    (or has just read) — their guides may have been left out.
+    """
+    if plan is None or plan.selection is None:
         return ()
-    return context_misses(plan.selection, tool_names)
+    if not tool_names and not node_kinds:
+        return ()
+    return context_misses(plan.selection, tool_names, node_kinds=node_kinds)
 
 
 def _log_turn_end(
@@ -382,25 +392,33 @@ def _log_turn_end(
     plan: _ContextPlan | None,
     escalated: tuple[str, ...] = (),
     forced_final: bool = False,
+    node_kinds: frozenset[str] = frozenset(),
+    calls: list[tuple[int, int]] | tuple[tuple[int, int], ...] = (),
+    results: list[tuple[str, int]] | tuple[tuple[str, int], ...] = (),
 ) -> None:
     """Grep-friendly per-turn cost lines: TURN_TOKENS (+ CTX_SHADOW / CTX).
 
-    Provider token counts cover every round of the turn; the breakdown is the
-    tiktoken estimate of what round 1 SENT (each later round resends it plus
-    the tool traffic so far — the full prompt from the round after an
-    escalation).
+    `prompt`/`completion` are the provider's totals over every model call of
+    the turn; `calls=` splits them per call (prompt/completion, provider
+    counts) — each call re-sends everything before it, so a large tool
+    result shows up as the jump between two calls. `results=` is each tool
+    result's own size (tiktoken estimate). The `*_est` breakdown is the
+    tiktoken estimate of what call 1 SENT (the full prompt from the call
+    after an escalation).
     """
     called = ",".join(tools_called) or "-"
+    per_call = ",".join(f"{p}/{c}" for p, c in calls) or "-"
+    per_result = ",".join(f"{n}:{t}" for n, t in results) or "-"
     logger.info(
         "TURN_TOKENS thread=%s rounds=%d tool_calls=%d "
         "prompt=%d completion=%d total=%d provider=%s model=%s "
         "mode=%s panel=%s system_est=%d tools_est=%d history_est=%d "
-        "called=%s%s",
+        "called=%s calls=%s results=%s%s",
         thread_id, rounds, len(tools_called),
         prompt_tokens, completion_tokens, total_tokens, provider, model,
         mode or _DEFAULT_MODE_LABEL, panel or "-",
         breakdown.system_tokens, breakdown.tool_tokens,
-        breakdown.history_tokens, called,
+        breakdown.history_tokens, called, per_call, per_result,
         " (forced_final)" if forced_final else "",
     )
     if plan is None:
@@ -408,14 +426,18 @@ def _log_turn_end(
     full = plan.full_tokens
     # Misses against the router's own pick: what enabling every narrowing
     # would have got wrong — the evidence for switching the next one on.
-    router_misses = context_misses(plan.router, tools_called)
+    router_misses = context_misses(
+        plan.router, tools_called, node_kinds=node_kinds,
+    )
+    modules = ",".join(plan.router.modules) or "-"
     if plan.switch == MODE_SHADOW:
         saved = full - plan.router_tokens
         logger.info(
             "CTX_SHADOW thread=%s tier=%s full=%d would_send=%d saved=%d "
-            "saved_pct=%d sections=%s signals=%s misses=%s",
+            "saved_pct=%d modules=%s sections=%s signals=%s misses=%s",
             thread_id, plan.router.tier, full, plan.router_tokens, saved,
             round(100 * saved / full) if full else 0,
+            modules,
             ",".join(plan.router.sections) or "-",
             ",".join(plan.router.signals) or "-",
             ",".join(router_misses) or "none",
@@ -430,11 +452,11 @@ def _log_turn_end(
     saved = full - plan.sent_tokens
     logger.info(
         "CTX thread=%s prompt=%s full=%d sent=%d saved=%d saved_pct=%d "
-        "router_tier=%s router_would_send=%d sections=%s signals=%s "
-        "router_misses=%s escalated=%s",
+        "router_tier=%s router_would_send=%d modules=%s sections=%s "
+        "signals=%s router_misses=%s escalated=%s",
         thread_id, prompt_kind, full, plan.sent_tokens, saved,
         round(100 * saved / full) if full else 0,
-        plan.router.tier, plan.router_tokens,
+        plan.router.tier, plan.router_tokens, modules,
         ",".join(plan.selection.sections) if plan.selection else "all",
         ",".join(plan.router.signals) or "-",
         ",".join(router_misses) or "none",
@@ -1067,6 +1089,9 @@ async def post_message_stream(
         # Set when the model reaches for something the narrowed prompt left
         # out; from then on the turn runs on the full prompt.
         escalated: tuple[str, ...] = ()
+        # Email / decision nodes the model wrote or read this turn (logged
+        # as router_misses evidence; drives escalation).
+        turn_node_kinds: frozenset[str] = frozenset()
         max_rounds = settings.AUTOBOT_MAX_TOOL_ROUNDS
 
         # Round 1 tries the candidate chain; rounds 2+ stay pinned to
@@ -1079,6 +1104,10 @@ async def post_message_stream(
         turn_completion_tokens = 0
         turn_total_tokens = 0
         turn_tools_called: list[str] = []
+        # Per model call (provider prompt/completion) and per tool result
+        # (tiktoken estimate) — the TURN_TOKENS breakdown.
+        turn_calls: list[tuple[int, int]] = []
+        turn_results: list[tuple[str, int]] = []
         turn_provider = ""
         turn_model = ""
 
@@ -1206,6 +1235,10 @@ async def post_message_stream(
             tool_calls = final_payload.get("tool_calls") or []
 
             turn_prompt_tokens += int(final_payload.get("prompt_tokens") or 0)
+            turn_calls.append((
+                int(final_payload.get("prompt_tokens") or 0),
+                int(final_payload.get("completion_tokens") or 0),
+            ))
             turn_completion_tokens += int(final_payload.get("completion_tokens") or 0)
             turn_total_tokens += int(final_payload.get("total_tokens") or 0)
             turn_tools_called.extend(
@@ -1272,6 +1305,9 @@ async def post_message_stream(
                     breakdown=breakdown,
                     plan=plan,
                     escalated=escalated,
+                    node_kinds=turn_node_kinds,
+                    calls=turn_calls,
+                    results=turn_results,
                 )
                 yield sse_done((persisted_env or {}).get("data") or {})
                 return
@@ -1280,11 +1316,13 @@ async def post_message_stream(
             # rest of the turn to the full prompt. Write tools in THIS round
             # are held back (planned without their instructions); reads run.
             hold_writes = False
+            write_kinds = write_call_node_kinds(tool_calls)
+            turn_node_kinds |= write_kinds
             if not escalated:
                 misses = _escalation_misses(plan, [
                     (tc.get("function") or {}).get("name") or ""
                     for tc in tool_calls if isinstance(tc, dict)
-                ])
+                ], node_kinds=write_kinds)
                 if misses:
                     escalated = misses
                     hold_writes = True
@@ -1342,6 +1380,11 @@ async def post_message_stream(
                 "tool_calls": tool_calls,
             })
 
+            # Email / decision nodes in workflows read this round: a later
+            # round may edit them, so load their guides now rather than
+            # hold that write back.
+            read_kinds: frozenset[str] = frozenset()
+
             # Serial dispatch — parallel is possible but order matters
             # for deterministic behavior and Django dominates wall-clock.
             for tc in tool_calls:
@@ -1385,6 +1428,9 @@ async def post_message_stream(
 
                 # `default=str` handles datetime/UUID values from Django.
                 result_content = _json.dumps(result, default=str)
+                turn_results.append((fn_name, count_tokens(result_content)))
+                if fn_name == "read_workflow":
+                    read_kinds |= workflow_node_kinds(result_content)
                 tool_msg_payload = {
                     "role": "tool",
                     "content": result_content,
@@ -1419,6 +1465,23 @@ async def post_message_stream(
                     "tool_call_id": tc_id,
                     "content": result_content,
                 })
+
+            turn_node_kinds |= read_kinds
+            if not escalated:
+                misses = _escalation_misses(plan, [], node_kinds=read_kinds)
+                if misses:
+                    # Nothing to hold back — the reads already ran; the
+                    # next round just plans with the full instructions.
+                    escalated = misses
+                    llm_messages[0] = {
+                        "role": "system", "content": full_system_prompt,
+                    }
+                    sent_tool_schemas = tool_schemas
+                    logger.info(
+                        "Dynamic context escalated to the full prompt after "
+                        "a read: thread=%s round=%d misses=%s",
+                        thread_id, round_num, ",".join(misses),
+                    )
 
         # Hit max rounds without the model volunteering a final answer.
         # Rather than dead-ending with an error, make ONE more call with NO
@@ -1508,6 +1571,12 @@ async def post_message_stream(
             plan=plan,
             escalated=escalated,
             forced_final=True,
+            node_kinds=turn_node_kinds,
+            calls=turn_calls + [(
+                int(forced_payload.get("prompt_tokens") or 0),
+                int(forced_payload.get("completion_tokens") or 0),
+            )],
+            results=turn_results,
         )
         yield sse_done((persisted_env or {}).get("data") or {})
 

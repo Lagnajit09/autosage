@@ -52,8 +52,8 @@ def test_script_narrowing_drops_only_the_workflow_authoring():
     sel = _narrow("write a bash script to check disk usage", enabled={"script"})
     assert sel is not None
     got = set(sel.sections)
-    assert {"authoring_intro", "parameters", "script_conventions", "gotchas"} <= got
-    assert not got & {"workflow_shape", "triggers", "email_node", "edges"}
+    assert {"authoring_intro", "parameters", "script_conventions", "gotchas_scripts"} <= got
+    assert not got & {"workflow_shape", "triggers", "email_node", "edges", "gotchas_workflows"}
     # "reference" isn't enabled, so every core section is still there.
     assert set(p.CORE_SECTIONS) <= got
 
@@ -215,7 +215,7 @@ def test_ctx_log_line(monkeypatch, caplog):
 class _Stream:
     """Fakes for one streamed turn: Django, the LLM (scripted rounds), tools."""
 
-    def __init__(self, monkeypatch, *, rounds, enabled, history=None):
+    def __init__(self, monkeypatch, *, rounds, enabled, history=None, results=None):
         from llm.client import LLMResolution
 
         self.calls: list[dict] = []        # what each LLM round received
@@ -253,7 +253,7 @@ class _Stream:
         async def fake_dispatch(name, args, jwt, *, allowed_names=None, context=None):
             assert allowed_names is None or name in allowed_names
             stream.dispatched.append(name)
-            return {"id": "new-1", "name": "x"}
+            return (results or {}).get(name, {"id": "new-1", "name": "x"})
 
         async def fake_resolve(**kw):
             return [LLMResolution(model="p/m", api_key="k", provider="p",
@@ -366,3 +366,62 @@ def test_stream_no_escalation_when_prompt_covered_the_call(monkeypatch):
     s.run("write a bash script that checks disk usage")
     assert s.calls[0]["system"] == s.calls[1]["system"]  # stayed narrowed
     assert s.dispatched == ["create_script"]
+
+
+# ── Node-guide escalation (email / decision) ────────────────────────────────
+
+_EMAIL_WORKFLOW = {
+    "id": "w1", "name": "nightly",
+    "nodes": [
+        {"id": "trigger-1", "type": "trigger", "data": {"type": "schedule"}},
+        {"id": "action-2", "type": "action", "data": {"type": "email"}},
+    ],
+    "edges": [],
+}
+
+
+def test_stream_holds_back_a_write_adding_an_unguided_email_node(monkeypatch):
+    s = _Stream(monkeypatch, enabled={"workflow"}, rounds=[
+        {"tool_calls": [_tool_call("c1", "create_workflow", _EMAIL_WORKFLOW)]},
+        {"tool_calls": [_tool_call("c2", "create_workflow", _EMAIL_WORKFLOW)]},
+        {"content": "Created."},
+    ])
+    s.run("build a workflow that runs nightly")
+    full = p.get_system_prompt(mode="generation")
+    assert "## 6. Action / email node" not in s.calls[0]["system"]
+    assert s.calls[1]["system"] == full
+    assert s.dispatched == ["create_workflow"]  # only the re-sent call
+    held = next(m for m in s.posts if m.get("tool_call_id") == "c1")
+    assert json.loads(held["content"]) == chat._HELD_BACK_RESULT
+
+
+def test_stream_reading_an_email_workflow_loads_the_guide_early(monkeypatch):
+    s = _Stream(
+        monkeypatch, enabled={"workflow"},
+        results={"read_workflow": _EMAIL_WORKFLOW},
+        rounds=[
+            {"tool_calls": [_tool_call("c1", "read_workflow", {"workflow_id": "w1"})]},
+            {"tool_calls": [_tool_call("c2", "update_workflow", _EMAIL_WORKFLOW)]},
+            {"content": "Updated."},
+        ],
+    )
+    s.run("change my nightly workflow to run at 9")
+    full = p.get_system_prompt(mode="generation")
+    assert "## 6. Action / email node" not in s.calls[0]["system"]
+    assert s.calls[1]["system"] == full  # switched after the read
+    # Nothing held back: the write was planned with the guide in view.
+    assert s.dispatched == ["read_workflow", "update_workflow"]
+
+
+def test_stream_execution_script_run_gets_the_script_part_only(monkeypatch):
+    s = _Stream(monkeypatch, enabled={"mode"}, rounds=[
+        {"tool_calls": [_tool_call("c1", "run_script", {"script_id": 3})]},
+        {"content": "Executing."},
+    ])
+    s.run("run my backup script on server one", mode="execution")
+    system = s.calls[0]["system"]
+    assert "## Script runs" in system
+    assert "## Workflow run checklist" not in system
+    assert "Secrets (non-negotiable)" in system   # intro always sent
+    assert s.calls[1]["system"] == system          # no escalation needed
+    assert s.dispatched == ["run_script"]

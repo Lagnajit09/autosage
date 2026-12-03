@@ -18,6 +18,7 @@ from typing import Any
 from conversation.compaction import placeholder_error
 from conversation.persistence import DjangoUnavailable, get_django_client
 from llm.tools import ToolDefinition, register_tool
+from tools._listing import clip, compact, short_time
 from tools._security import mask_password_params
 
 logger = logging.getLogger(__name__)
@@ -114,7 +115,25 @@ async def _handler_list_workflows(args: dict[str, Any], jwt: str) -> dict[str, A
         return {"error": f"Storage unreachable: {e}"}
     if s != 200:
         return _django_error(s, body, "Failed to list workflows")
-    return {"workflows": (body or {}).get("data") or []}
+    return {"workflows": [_list_row(w) for w in (body or {}).get("data") or []]}
+
+
+def _list_row(wf: Any) -> Any:
+    """One `list_workflows` row: what the model needs to pick a workflow.
+
+    Drops created_at and total_edges; times to the minute.
+    """
+    if not isinstance(wf, dict):
+        return wf
+    return compact({
+        "id": wf.get("id"),
+        "name": wf.get("name"),
+        "description": clip(wf.get("description")),
+        "nodes": wf.get("total_nodes"),
+        "runs": wf.get("runs"),
+        "last_run": short_time(wf.get("last_run")),
+        "modified": short_time(wf.get("modified_at")),
+    })
 
 
 async def _handler_read_workflow(args: dict[str, Any], jwt: str) -> dict[str, Any]:
@@ -244,9 +263,9 @@ register_tool(ToolDefinition(
     name="list_workflows",
     description=(
         "List every workflow owned by the current user. Returns id, "
-        "name, description, total_nodes, total_edges, runs (count), "
-        "and last_run timestamp for each. Does NOT include the full "
-        "nodes/edges JSON — call `read_workflow` for that."
+        "name, description, nodes (count), runs (count), last_run and "
+        "modified (UTC) for each; empty fields are omitted. Does NOT "
+        "include the nodes/edges JSON — call `read_workflow` for that."
     ),
     parameters_schema={
         "type": "object",

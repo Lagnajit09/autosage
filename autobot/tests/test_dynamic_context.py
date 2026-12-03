@@ -35,14 +35,26 @@ def test_section_ids_are_the_expected_set():
     assert list(p.AUTHORING_SECTIONS) == [
         "authoring_intro", "workflow_shape", "triggers", "script_node",
         "email_node", "decision_node", "parameters", "edges",
-        "script_conventions", "gotchas",
+        "script_conventions", "gotchas_scripts", "gotchas_workflows",
     ]
+    assert {m: list(s) for m, s in p.MODE_SECTIONS.items()} == {
+        "research": ["mode_research", "research_investigate", "read_path"],
+        "generation": ["mode_generation"],
+        "execution": [
+            "mode_execution", "exec_workflow", "exec_script",
+            "exec_investigate",
+        ],
+    }
 
 
 def test_each_section_starts_with_its_heading():
     assert p.CORE_SECTIONS["scope"].startswith("## 0. Refusal scope")
     assert p.CORE_SECTIONS["integrity"].startswith("## 0b. Instruction")
-    assert p.AUTHORING_SECTIONS["gotchas"].startswith("## 12b. Gotchas")
+    assert p.AUTHORING_SECTIONS["gotchas_scripts"].startswith("## 12b. Gotchas")
+    assert p.AUTHORING_SECTIONS["gotchas_workflows"].startswith("## 12c. Gotchas")
+    for mode, sections in p.MODE_SECTIONS.items():
+        assert "".join(sections.values()) == p._MODE_PROMPTS[mode]
+        assert next(iter(sections.values())).startswith("## Active mode")
 
 
 @pytest.mark.parametrize("mode", _MODES)
@@ -141,7 +153,8 @@ def test_research_never_gets_authoring():
 
 def test_generation_script_only_gets_the_script_subset():
     got = _sections("write a bash script to check disk usage", mode="generation")
-    assert {"script_conventions", "parameters", "gotchas"} <= got
+    assert {"script_conventions", "parameters", "gotchas_scripts"} <= got
+    assert "gotchas_workflows" not in got
     assert "email_node" not in got
     assert "workflow_shape" not in got
 
@@ -155,12 +168,16 @@ def test_script_editor_panel_is_script_only():
     assert "workflow_shape" not in got
 
 
-def test_workflow_intent_gets_the_whole_authoring_spec():
+def test_workflow_intent_gets_the_workflow_spec_and_signalled_guides():
     got = _sections(
         "create a workflow: run my script daily and email the result",
         mode="generation",
     )
-    assert set(p.AUTHORING_SECTIONS) <= got
+    # Everything but the decision guide — no branching was asked for.
+    assert set(p.AUTHORING_SECTIONS) - {"decision_node"} <= got
+    assert "decision_node" not in got
+    got = _sections("build a workflow: if disk > 80, alert", mode="generation")
+    assert "decision_node" in got and "email_node" not in got
 
 
 def test_unclear_intent_in_a_write_mode_gets_everything():
@@ -188,16 +205,20 @@ def test_sticky_signal_from_recent_history():
         "also make the script quieter", mode="generation", history=history,
     )
     assert "workflow" in sel.signals  # sticky from create_workflow
-    assert set(p.AUTHORING_SECTIONS) <= set(sel.sections)
+    assert "workflow.build" in sel.modules
+    assert set(p.AUTHORING_SECTIONS) - {"email_node", "decision_node"} <= set(
+        sel.sections,
+    )
 
 
-def test_sticky_signal_expires_after_two_user_turns():
+def test_sticky_signal_expires_after_three_user_turns():
     history = [
         {"role": "user", "content": "build it"},
         {"role": "assistant", "content": "", "tool_calls": [
             {"id": "c1", "type": "function",
              "function": {"name": "create_workflow", "arguments": "{}"}},
         ]},
+        {"role": "user", "content": "0"},
         {"role": "user", "content": "a"},
         {"role": "user", "content": "b"},
         {"role": "user", "content": "c"},
@@ -208,7 +229,9 @@ def test_sticky_signal_expires_after_two_user_turns():
 
 def test_sections_are_in_canonical_order():
     sel = ctx.select_context("email me when the cron run fails", mode="execution")
-    order = list(p.CORE_SECTIONS) + list(p.AUTHORING_SECTIONS)
+    order = list(p.CORE_SECTIONS) + list(p.AUTHORING_SECTIONS) + [
+        sid for s in p.MODE_SECTIONS.values() for sid in s
+    ]
     assert list(sel.sections) == sorted(sel.sections, key=order.index)
 
 
