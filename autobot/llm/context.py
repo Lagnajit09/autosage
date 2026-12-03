@@ -168,6 +168,8 @@ class ContextSelection:
     # at all (`full_sections`), so misses only count real omissions.
     mode: str = ""
     panel: str = ""
+    # The composer intent that picked the modules ("" = routed from text).
+    intent: str = ""
 
     @property
     def advertises_tools(self) -> bool:
@@ -351,6 +353,7 @@ def detect_signals(
     for tool in _recent_tool_names(history or []):
         found.update(_TOOL_SIGNALS.get(tool, ()))
     found |= _recent_node_kinds(history or [])
+    found |= _intent_signals(history or [])
     return tuple(sorted(found))
 
 
@@ -480,15 +483,144 @@ def route_modules(
     return expand_modules(picked)
 
 
+# ── Intents ("/" menu in the chat composer) ─────────────────────────────────
+#
+# An intent is the user saying what the turn is about, so the prompt doesn't
+# have to be guessed from keywords. It only picks prompt sections — tool
+# access stays the mode∩panel floor — and misses still escalate, so a wrong
+# pick costs a round, never a wrong write. An intent whose tool the turn
+# can't use (e.g. Run in Generation mode) is ignored and the turn is routed
+# from the text as usual.
+
+
+@dataclass(frozen=True)
+class Intent:
+    modules: tuple[str, ...]
+    # Signals the intent stands for. Added to the turn's signals (and, via
+    # the stored message, to the next few turns' sticky signals).
+    signals: tuple[str, ...]
+    # The tool the intent is about — must be callable this turn.
+    tool: str
+    # Optional modules a message signal can add (an "email me" in a
+    # Create-workflow message still loads the email guide).
+    addons: tuple[tuple[str, str], ...] = ()
+
+
+_WORKFLOW_ADDONS = (("email", "workflow.email"), ("decision", "workflow.decision"))
+_RUN_ADDONS = (("investigate", "investigate"),)
+
+INTENTS: dict[str, Intent] = {
+    "workflow.create": Intent(
+        ("workflow.build",), ("workflow", "build"), "create_workflow",
+        _WORKFLOW_ADDONS,
+    ),
+    "workflow.update": Intent(
+        ("workflow.build",), ("workflow", "build"), "update_workflow",
+        _WORKFLOW_ADDONS,
+    ),
+    "workflow.analyze": Intent(
+        ("workflow.read",), ("workflow",), "read_workflow",
+    ),
+    "workflow.run": Intent(
+        ("exec.workflow",), ("workflow", "run"), "preview_workflow_run",
+        _RUN_ADDONS,
+    ),
+    "script.create": Intent(
+        ("script.build",), ("script", "build"), "create_script",
+    ),
+    "script.update": Intent(
+        ("script.build",), ("script", "build"), "update_script",
+    ),
+    "script.analyze": Intent((), ("script",), "read_script"),
+    "script.run": Intent(
+        ("exec.script",), ("script", "run"), "run_script", _RUN_ADDONS,
+    ),
+    "run.investigate": Intent(
+        ("investigate",), ("run", "investigate"), "read_run_logs",
+    ),
+    "run.history": Intent(("runs",), ("run",), "get_execution_histories"),
+    "vault.find": Intent(("vault",), ("vault",), "list_vault_resources"),
+}
+
+
+def _check_intents() -> None:
+    bad = {
+        name for name, intent in INTENTS.items()
+        if set(intent.modules) - set(MODULES)
+        or {m for _, m in intent.addons} - set(MODULES)
+    }
+    if bad:
+        raise RuntimeError(f"Intents name unknown modules: {sorted(bad)}")
+
+
+_check_intents()
+
+
+def resolve_intent(
+    raw: Any, allowed_tools: Iterable[str] | None,
+) -> str:
+    """The intent this turn can use, or "" (unknown, or its tool isn't
+    available in this mode/panel)."""
+    if not isinstance(raw, str):
+        return ""
+    name = raw.strip().lower()
+    intent = INTENTS.get(name)
+    if intent is None:
+        return ""
+    if allowed_tools is not None and intent.tool not in set(allowed_tools):
+        return ""
+    return name
+
+
+def _intent_signals(history: list[dict[str, Any]]) -> set[str]:
+    """Signals of intents picked in the recent user turns (sticky)."""
+    found: set[str] = set()
+    for m in _recent_messages(history):
+        if m.get("role") == "user":
+            intent = INTENTS.get(str(m.get("intent") or ""))
+            if intent is not None:
+                found.update(intent.signals)
+    return found
+
+
+def _select_for_intent(
+    name: str, signals: tuple[str, ...], *, mode: str, panel: str,
+) -> ContextSelection:
+    intent = INTENTS[name]
+    has = set(signals) | set(intent.signals)
+    picked = {"base", "core", *intent.modules}
+    picked.update(m for signal, m in intent.addons if signal in has)
+    modules = expand_modules(picked)
+    wanted = set(module_sections(modules)) & full_sections(mode, panel)
+    return ContextSelection(
+        tier=TIER_FULL,
+        sections=_ordered(wanted),
+        include_mode_layer=True,
+        signals=tuple(sorted(has)),
+        modules=modules,
+        mode=mode,
+        panel=panel,
+        intent=name,
+    )
+
+
 def select_context(
     message: str,
     *,
     mode: str = "",
     panel: str = "",
     history: list[dict[str, Any]] | None = None,
+    intent: str = "",
 ) -> ContextSelection:
-    """Pick the prompt sections for one turn. Pure function."""
+    """Pick the prompt sections for one turn. Pure function.
+
+    `intent` must already be resolved (`resolve_intent`); with one, the
+    intent decides the modules and the text only adds its optional ones.
+    """
     signals = detect_signals(message, panel=panel, history=history)
+
+    if intent in INTENTS:
+        return _select_for_intent(intent, signals, mode=mode, panel=panel)
 
     if is_small_talk(message):
         return ContextSelection(
@@ -684,7 +816,22 @@ def narrow_selection(
         modules=selection.modules,
         mode=selection.mode,
         panel=selection.panel,
+        intent=selection.intent,
     )
+
+
+def intent_selection(
+    selection: ContextSelection, *, mode: str = "", panel: str = "",
+) -> ContextSelection | None:
+    """What "on" sends for an intent pick: exactly the pick.
+
+    Intents skip the AUTOBOT_DYNAMIC_TIERS rollout — the user stated what
+    the turn is about, and misses still escalate. None when the pick is the
+    whole prompt anyway (same bytes as "off").
+    """
+    if set(selection.sections) >= full_sections(mode, panel):
+        return None
+    return selection
 
 
 def history_has_tool_traffic(history: list[dict[str, Any]]) -> bool:

@@ -259,6 +259,13 @@ class Message(models.Model):
     # SSE streams that die mid-flight and trigger a client retry.
     client_id = models.CharField(max_length=128, blank=True)
 
+    # The chat-composer intent the user picked for this message ("/" menu,
+    # e.g. "workflow.create"), user messages only. Autobot uses it to pick
+    # the prompt sections for this turn and the next few; the SPA shows it
+    # as a chip. A hint, never authorization — tool access is decided by
+    # mode/panel in autobot. Null for typed messages and older rows.
+    intent = models.CharField(max_length=40, null=True, blank=True)
+
     # True when the turn was served from the user's BYO LLMConfig.
     # Distinguishes provider="gemini" via admin pool from provider="gemini"
     # via a user-supplied Gemini key — same provider string, different

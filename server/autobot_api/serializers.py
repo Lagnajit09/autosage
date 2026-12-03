@@ -1,6 +1,11 @@
+import re
+
 from rest_framework import serializers
 
 from autobot_api.models import LLMConfig, Message, Summary, Thread, UserSettings
+
+# "<area>.<action>" — e.g. "workflow.create", "run.investigate".
+_INTENT_RE = re.compile(r"[a-z]{2,16}\.[a-z]{2,16}")
 
 
 class LLMConfigSerializer(serializers.ModelSerializer):
@@ -178,9 +183,21 @@ class MessageSerializer(serializers.ModelSerializer):
             'tool_call_id',
             'client_id',
             'is_byo',
+            'intent',
             'created_at',
         ]
         read_only_fields = ['id', 'created_at']
+
+    def validate_intent(self, value):
+        # Shape only — autobot owns the list of intents and ignores unknown
+        # ones. Empty means "no intent".
+        if not value:
+            return None
+        if not _INTENT_RE.fullmatch(value):
+            raise serializers.ValidationError(
+                'Must look like "<area>.<action>", e.g. "workflow.create".'
+            )
+        return value
 
     def validate_tool_calls(self, value):
         if value is None:
@@ -200,6 +217,10 @@ class MessageSerializer(serializers.ModelSerializer):
         # tool_call_id empty) isn't strictly enforceable — LiteLLM can
         # emit either shape — so we don't gate on it.
         role = attrs.get('role') or (self.instance.role if self.instance else None)
+        if attrs.get('intent') and role != Message.Role.USER:
+            raise serializers.ValidationError(
+                {'intent': 'Only user messages carry an intent.'}
+            )
         if role == Message.Role.TOOL:
             tool_call_id = attrs.get('tool_call_id', '')
             if self.instance is not None and not tool_call_id:

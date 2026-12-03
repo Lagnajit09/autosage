@@ -58,7 +58,9 @@ from llm.context import (
     dynamic_context_mode,
     enabled_narrowings,
     history_has_tool_traffic,
+    intent_selection,
     narrow_selection,
+    resolve_intent,
     select_context,
     workflow_node_kinds,
     write_call_node_kinds,
@@ -301,8 +303,13 @@ def _plan_context(
     summary_text: str,
     full_system_tokens: int,
     tool_tokens: int,
+    intent: str = "",
 ) -> _ContextPlan | None:
     """Pick this turn's prompt sections (`None` = switch off or failure).
+
+    `intent` is the resolved composer intent ("" = none). It's honoured
+    only while the switch is on — "off" stays the kill switch — and it
+    skips the narrowing rollout list.
 
     Any failure is logged and the turn gets the full prompt, exactly as with
     the switch off — the router can make a turn cheaper, never break it.
@@ -312,7 +319,7 @@ def _plan_context(
         return None
     try:
         router = select_context(
-            content, mode=mode, panel=panel, history=history,
+            content, mode=mode, panel=panel, history=history, intent=intent,
         )
         # A small-talk turn normally gets no tools, but keeps them when the
         # history it carries holds tool calls (see history_has_tool_traffic).
@@ -341,9 +348,12 @@ def _plan_context(
         )
         if switch != MODE_ON:
             return plan
-        chosen = narrow_selection(
-            router, enabled=enabled_narrowings(), mode=mode, panel=panel,
-        )
+        if router.intent:
+            chosen = intent_selection(router, mode=mode, panel=panel)
+        else:
+            chosen = narrow_selection(
+                router, enabled=enabled_narrowings(), mode=mode, panel=panel,
+            )
         if chosen is None:
             return plan
         prompt, with_tools, sent_tokens = _compose(chosen)
@@ -433,9 +443,11 @@ def _log_turn_end(
     if plan.switch == MODE_SHADOW:
         saved = full - plan.router_tokens
         logger.info(
-            "CTX_SHADOW thread=%s tier=%s full=%d would_send=%d saved=%d "
-            "saved_pct=%d modules=%s sections=%s signals=%s misses=%s",
-            thread_id, plan.router.tier, full, plan.router_tokens, saved,
+            "CTX_SHADOW thread=%s tier=%s intent=%s full=%d would_send=%d "
+            "saved=%d saved_pct=%d modules=%s sections=%s signals=%s "
+            "misses=%s",
+            thread_id, plan.router.tier, plan.router.intent or "-", full,
+            plan.router_tokens, saved,
             round(100 * saved / full) if full else 0,
             modules,
             ",".join(plan.router.sections) or "-",
@@ -451,10 +463,11 @@ def _log_turn_end(
         prompt_kind = "narrowed"
     saved = full - plan.sent_tokens
     logger.info(
-        "CTX thread=%s prompt=%s full=%d sent=%d saved=%d saved_pct=%d "
-        "router_tier=%s router_would_send=%d modules=%s sections=%s "
-        "signals=%s router_misses=%s escalated=%s",
-        thread_id, prompt_kind, full, plan.sent_tokens, saved,
+        "CTX thread=%s prompt=%s intent=%s full=%d sent=%d saved=%d "
+        "saved_pct=%d router_tier=%s router_would_send=%d modules=%s "
+        "sections=%s signals=%s router_misses=%s escalated=%s",
+        thread_id, prompt_kind, plan.router.intent or "-", full,
+        plan.sent_tokens, saved,
         round(100 * saved / full) if full else 0,
         plan.router.tier, plan.router_tokens, modules,
         ",".join(plan.selection.sections) if plan.selection else "all",
@@ -804,6 +817,12 @@ async def post_message_stream(
     client_id: str | None = body.get("client_id")
     mode: str = body.get("mode") or ""
     panel: str = body.get("panel") or ""
+    # Composer intent ("/" menu). Untrusted: kept only if it's a known
+    # intent whose tool this mode/panel can call; it only shapes the
+    # prompt, never tool access.
+    intent = resolve_intent(
+        body.get("intent"), _effective_allowed_tools(mode, panel),
+    )
 
     client = get_django_client()
 
@@ -816,6 +835,8 @@ async def post_message_stream(
     }
     if client_id:
         user_payload["client_id"] = client_id
+    if intent:
+        user_payload["intent"] = intent
     try:
         s, user_env = await client.request(
             method="POST",
@@ -1074,6 +1095,7 @@ async def post_message_stream(
             summary_text=existing_summary_text,
             full_system_tokens=count_tokens(full_system_prompt),
             tool_tokens=tool_tokens,
+            intent=intent,
         )
         # Dynamic context ("on"): send the narrowed prompt. Tool ACCESS is
         # untouched — `allowed_tools` still gates dispatch — only the prompt
