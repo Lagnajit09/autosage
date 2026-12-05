@@ -1098,7 +1098,9 @@ async def post_message_stream(
             mode=mode,
             panel=panel,
         )
-        context_window = get_model_context_window(resolution.model_name)
+        context_window = get_model_context_window(
+            resolution.model_name, resolution.provider,
+        )
         target_tokens = int(
             context_window * settings.AUTOBOT_CONTEXT_TARGET_RATIO,
         )

@@ -65,10 +65,32 @@ def count_message_tokens(messages: list[dict[str, Any]]) -> int:
     return total + 2
 
 
-# LiteLLM has `litellm.model_cost` but it's patchy and version-dependent;
-# hardcoding the models we use is more reliable.
+# ── Context windows ─────────────────────────────────────────────────────────
+#
+# The window only sets WHEN history gets summarized (target = ratio × window).
+# Too small → summaries far too often (cost + lost detail); too large → the
+# provider rejects an over-long request. So each source below is ordered by
+# how sure it is about THIS host serving THIS model, and the guessy ones lean
+# low. Resolution order (`get_model_context_window`):
+#
+#   1. AUTOBOT_MODEL_CONTEXT_WINDOWS (operator override)
+#   2. litellm's entry for this exact provider + model
+#   3. _MODEL_CONTEXT_WINDOWS below (models' published windows)
+#   4. litellm entries for the same model on OTHER hosts (lower median,
+#      capped at _MAX_GUESSED_WINDOW)
+#   5. _DEFAULT_CONTEXT_WINDOW
+#
+# litellm's map (`litellm.model_cost`) is fetched from GitHub at import and
+# falls back to the copy bundled with the installed version when that fails
+# (far fewer models), so it is never the only source. Its `nvidia_nim/`
+# entries carry the output limit only — never use `max_output_tokens` as the
+# window, it's a fraction of it.
+
+# Published windows of commonly used models. Keys match the model id's last
+# path segment, exactly or as a substring (versioned / suffixed variants), so
+# keep them specific enough not to catch a different model.
 _MODEL_CONTEXT_WINDOWS: dict[str, int] = {
-    # Gemini family — all 1M-context.
+    # Gemini — 1M context.
     "gemini-1.5-flash":   1_000_000,
     "gemini-1.5-pro":     1_000_000,
     "gemini-2.0-flash":   1_000_000,
@@ -78,13 +100,25 @@ _MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     "gpt-4o":             128_000,
     "gpt-4o-mini":        128_000,
     "gpt-4-turbo":        128_000,
-    # Groq (Llama 3.1 generation).
+    "gpt-oss-20b":        131_072,
+    "gpt-oss-120b":       131_072,
+    # Llama.
     "llama-3.1-70b-versatile":          131_072,
     "llama-3.1-8b-instant":             131_072,
+    "llama-3.3-70b":                    131_072,
     "llama-4-scout-17b-16e-instruct":   131_072,
     # Older Groq Llama-3 — much smaller context.
     "llama3-70b-8192":    8_192,
     "llama3-8b-8192":     8_192,
+    # Mistral small (3.1 / 3.2) — 128k.
+    "mistral-small-3.1":  128_000,
+    "mistral-small-3.2":  128_000,
+    # Gemma 3 — 128k.
+    "gemma-3-27b":        128_000,
+    "gemma-3-12b":        128_000,
+    # DeepSeek's own API.
+    "deepseek-chat":      128_000,
+    "deepseek-reasoner":  128_000,
     # Anthropic.
     "claude-3-5-sonnet":  200_000,
     "claude-3-haiku":     200_000,
@@ -94,23 +128,158 @@ _MODEL_CONTEXT_WINDOWS: dict[str, int] = {
 
 # Conservative fallback — summarize early rather than 400 on overflow.
 _DEFAULT_CONTEXT_WINDOW = 32_000
+# Below this an entry is almost certainly a typo or a bogus map value.
+_MIN_CONTEXT_WINDOW = 4_096
+# Ceiling for a window borrowed from OTHER hosts: the same weights are served
+# anywhere from 32k to 1M (Nemotron 3.5 Super VL), and the 1M hosts are the
+# exception. An operator who knows better sets the override.
+_MAX_GUESSED_WINDOW = 262_144
 
 
-def get_model_context_window(model_name: str) -> int:
-    if not model_name:
-        return _DEFAULT_CONTEXT_WINDOW
-    bare = model_name.rsplit("/", 1)[-1].lower().strip()
-    if bare in _MODEL_CONTEXT_WINDOWS:
-        return _MODEL_CONTEXT_WINDOWS[bare]
+def _segment(model: str) -> str:
+    """The model's own name: last path segment, no `:free`-style suffix,
+    lowercased, without the `nvidia-` that NVIDIA's HF names repeat."""
+    seg = model.rsplit("/", 1)[-1].split(":", 1)[0].lower().strip()
+    return seg.removeprefix("nvidia-")
+
+
+def _window(value: Any) -> int | None:
+    return value if isinstance(value, int) and value >= _MIN_CONTEXT_WINDOW else None
+
+
+def _parse_overrides(raw: str) -> dict[str, int]:
+    """`AUTOBOT_MODEL_CONTEXT_WINDOWS` → {lowercased key: tokens}."""
+    out: dict[str, int] = {}
+    for entry in (raw or "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        key, sep, value = entry.rpartition("=")
+        try:
+            tokens = int(value.strip().replace("_", ""))
+        except ValueError:
+            tokens = 0
+        if not sep or not key.strip() or tokens < _MIN_CONTEXT_WINDOW:
+            logger.warning(
+                "Bad AUTOBOT_MODEL_CONTEXT_WINDOWS entry %r — expected "
+                "`model=tokens` with tokens >= %d", entry, _MIN_CONTEXT_WINDOW,
+            )
+            continue
+        out[key.strip().lower()] = tokens
+    return out
+
+
+def _from_override(provider: str, model: str) -> int | None:
+    from settings import get_settings
+
+    overrides = _parse_overrides(
+        getattr(get_settings(), "AUTOBOT_MODEL_CONTEXT_WINDOWS", ""),
+    )
+    if not overrides:
+        return None
+    lowered = model.lower()
+    for key in (f"{provider}/{lowered}" if provider else None, lowered,
+                lowered.split(":", 1)[0], _segment(model)):
+        if key and key in overrides:
+            return overrides[key]
+    return None
+
+
+def _litellm_map() -> dict[str, dict[str, Any]]:
+    try:
+        import litellm
+
+        return litellm.model_cost or {}
+    except Exception:  # noqa: BLE001 — a broken map must never break a turn
+        logger.warning("litellm model map unavailable", exc_info=True)
+        return {}
+
+
+def _from_litellm_exact(provider: str, model: str) -> int | None:
+    """This provider's own entry for this model (host-specific)."""
+    cost = _litellm_map()
+    names = [model, model.split(":", 1)[0]]
+    for name in names:
+        for key in ((f"{provider}/{name}" if provider else None), name):
+            entry = cost.get(key) if key else None
+            if not entry:
+                continue
+            # A bare key only counts when it's this provider's model.
+            if key == name and provider and entry.get("litellm_provider") not in (None, provider):
+                continue
+            window = _window(entry.get("max_input_tokens"))
+            if window:
+                return window
+    return None
+
+
+def _from_table(model: str) -> int | None:
+    seg = _segment(model)
+    if seg in _MODEL_CONTEXT_WINDOWS:
+        return _MODEL_CONTEXT_WINDOWS[seg]
     # Substring match catches versioned variants (e.g. "gemini-2.5-flash-001").
     for key, window in _MODEL_CONTEXT_WINDOWS.items():
-        if key in bare:
+        if key in seg:
             return window
-    logger.info(
-        "Unknown model '%s' — using fallback context window %d",
-        model_name, _DEFAULT_CONTEXT_WINDOW,
+    return None
+
+
+def _from_litellm_hosts(model: str) -> tuple[int, int] | None:
+    """Same model on other hosts → (lower median window, host count).
+
+    Hosts cap the same weights very differently (Llama 3.3 70B: 12k–131k),
+    so the max would overflow and the min would summarize constantly; the
+    lower median is the usual serving size, rounded towards safe, and never
+    above `_MAX_GUESSED_WINDOW`.
+    """
+    seg = _segment(model)
+    if not seg:
+        return None
+    windows = sorted(
+        w for key, entry in _litellm_map().items()
+        if _segment(key) == seg
+        and entry.get("mode") in (None, "chat", "responses")
+        and (w := _window(entry.get("max_input_tokens")))
     )
-    return _DEFAULT_CONTEXT_WINDOW
+    if not windows:
+        return None
+    return min(windows[(len(windows) - 1) // 2], _MAX_GUESSED_WINDOW), len(windows)
+
+
+@lru_cache(maxsize=256)
+def _resolve_context_window(provider: str, model: str) -> int:
+    window = _from_override(provider, model)
+    source = "override"
+    if window is None:
+        window, source = _from_litellm_exact(provider, model), "litellm"
+    if window is None:
+        window, source = _from_table(model), "table"
+    if window is None:
+        hosts = _from_litellm_hosts(model)
+        if hosts:
+            window, count = hosts
+            source = f"litellm-other-hosts({count})"
+    if window is None:
+        window, source = _DEFAULT_CONTEXT_WINDOW, "default"
+    # Once per model per process (cached) — says where the number came from.
+    logger.info(
+        "Context window %s/%s = %d (source=%s)",
+        provider or "-", model, window, source,
+    )
+    return window
+
+
+def get_model_context_window(model_name: str, provider: str = "") -> int:
+    """Context window used for the summarization budget.
+
+    `provider` is the Autosage provider (`nvidia_nim`, `openrouter`, …) and
+    `model_name` the model id as configured (the resolution's `model_name`,
+    NOT the litellm wire model — NVIDIA goes over the wire as `openai/…`).
+    """
+    model = (model_name or "").strip()
+    if not model:
+        return _DEFAULT_CONTEXT_WINDOW
+    return _resolve_context_window((provider or "").lower().strip(), model)
 
 
 # Tool messages over this size are digested before being sent to the LLM.

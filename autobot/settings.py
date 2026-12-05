@@ -166,6 +166,12 @@ class AutobotSettings(BaseSettings):
 
     AUTOBOT_CTX_TTL_SECONDS: int = 7200
     AUTOBOT_CONTEXT_TARGET_RATIO: float = 0.6
+    # Context windows for models the lookup can't size (summarizer budget).
+    # Comma-separated `model=tokens`; `model` may be `provider/model` (exact)
+    # or just the model id, e.g.
+    #   nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b=262144,gpt-oss-20b=131072
+    # Wins over every other source (conversation/summarizer.py).
+    AUTOBOT_MODEL_CONTEXT_WINDOWS: str = ""
     AUTOBOT_KEEP_LAST_N: int = 8
     # Finished turns whose write-tool arguments (workflow nodes/edges, script
     # source) stay verbatim in history; older ones get an outline placeholder
