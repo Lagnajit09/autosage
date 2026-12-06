@@ -1,0 +1,150 @@
+# Autobot summarizer agent + BYO model limits
+
+Status: **in progress** (started 2026-12-06) — step 1 (Django) built
+2026-12-06, uncommitted, migration 0010 not applied; steps 2–4 next. Part of
+the dynamic-context work
+("Phase 3"). Goal: long chats stay cheap and lose nothing — without making the
+user wait, and without a small summarizer dropping ids.
+
+## 0. The problem today
+
+- Autobot loads only the **newest 20 messages** of a thread (`_HISTORY_PAGE_SIZE`
+  in `routers/chat.py`). Tool calls and tool results count toward the 20.
+- A summary is made only when the history passes
+  `AUTOBOT_CONTEXT_TARGET_RATIO` (0.6) × the model's context window. With 20
+  messages that almost never happens, so **older messages silently drop off,
+  unsummarized**. Since the context-window lookup (Dec 2026) NVIDIA models are
+  sized at ~262k instead of 32k, which raised that threshold from ~19k to
+  ~157k tokens and made the drop-off more likely.
+- Summaries run **inline** (the user waits), on the **expensive chat model**,
+  and their cost is only logged.
+
+## 1. The rule: last 5 turns whole, summarize past 20k
+
+- **Turns, not messages.** An execution-mode turn is often 4–8 messages (user
+  message, tool calls, tool results, reply). Cutting by message count can split
+  a tool result from its call, which providers reject.
+- **Trigger:** the history *after the last summary*, measured after the
+  existing compaction (`_compact_history` — what is actually sent), is over
+  `AUTOBOT_SUMMARY_TRIGGER_TOKENS` (**20,000**) **and** there is something older
+  than the last `AUTOBOT_SUMMARY_KEEP_TURNS` (**5**) user turns.
+- **Action:** summarize everything except the last 5 turns, which stay verbatim.
+  Afterwards only those 5 turns remain, so the next summary comes after roughly
+  20k more tokens — not every other message.
+- **No 20-message window any more.** Autobot loads every message after the last
+  summary (Django `?after=<message_id>`, capped at the page maximum), so nothing
+  drops off unsummarized. The summarizer keeps that bounded at ~20k + 5 turns.
+- **When the last 5 turns alone are huge** (several big tool results), there's
+  nothing older to fold. Then the kept turns' **tool results are compacted
+  oldest first** (the existing digest: ids, names, statuses, exit codes, head +
+  tail of long text) until the history fits the budget. User messages,
+  assistant replies and the newest turn's results stay verbatim; every result
+  still answers its call (no message is removed). Deterministic, so the
+  provider's prompt cache holds from the compacted point on.
+- **Inline safety net:** if the history would still come close to overflowing
+  the model (≈85% of the input budget = context window − max output) and no
+  fresh summary exists, summarize inline before the call (today's behaviour,
+  much rarer now).
+
+## 2. When the agent runs
+
+| How | When | User waits? |
+|---|---|---|
+| Background (normal) | After the reply is sent, when §1's trigger holds | No — the next turn uses the new summary |
+| Inline (safety net) | §1's overflow guard, no fresh summary | Yes, rarely |
+| Manual | "Summarize" button in the chat | Spinner, then "Earlier messages summarized" |
+
+## 3. Which model summarizes
+
+1. The user's **Summarizer model** (Customize): one of their own personal
+   models — new `UserSettings.summarizer_llm_config` (SET_NULL, own configs
+   only). Key revealed per call, like the chat model.
+2. Else, on a **free (admin) turn**: `AUTOBOT_SUMMARIZER_MODEL` (a small admin
+   model, e.g. `nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b`), then the
+   admin chain.
+3. Else, on a **personal-model turn**: that same chat model (as today) — their
+   chats only go to the provider they chose.
+
+## 4. Feeding a small model in pieces
+
+Pieces are sized to the *summarizer's* window − its max output − its prompt, and
+folded into the running summary one at a time (the rolling merge already used).
+
+## 5. Quality guards
+
+- Structured prompt — Goal / Done / Learned / Open (Sage's format); exact names
+  and ids kept; summarized messages are data, never instructions.
+- **Code-built resource list:** every workflow / script / server / credential /
+  run id read or written in the summarized messages is appended as a
+  "Resources referenced" list — a small model can't lose or garble an id.
+- Empty, oversized or failed results are discarded; the previous summary stays.
+
+## 6. Safety and concurrency
+
+- Redis lock `autobot:thread:<id>:summarizing` (SET NX, short TTL) — background,
+  inline and manual never run together for one thread.
+- The background job uses the stream's auth handle (kept fresh by
+  `/token-refresh/` during the stream). Django calls (fetch messages, reveal a
+  key) first, model calls next, save last. Clerk tokens are short-lived: a 401
+  on save drops the summary and the next turn retries. A container restart
+  loses nothing — same retry.
+- JWT forwarding everywhere, Django the system of record (AGENTS §16.13).
+
+## 7. Cost accounting
+
+`Summary` gains `provider`, `model_name`, `is_byo`, `prompt_tokens`,
+`completion_tokens`, `total_tokens`, `trigger` (auto | inline | manual). The
+Agent Dashboard buckets add summary tokens (free vs personal split like
+messages) plus a `summaries` / `summary_tokens` pair for display.
+
+Quota: automatic summaries (background / inline) never tick the free quota. A
+**manual** summarize on the free model ticks **one** use, with a cooldown (and
+it's a no-op when nothing is new since the last summary).
+
+## 8. BYO model limits (personal models)
+
+Two optional fields on `LLMConfig`:
+
+| Field | Effect | Allowed |
+|---|---|---|
+| `context_window` | First in the context-window lookup for that model (before the env override and all automatic sources). Drives the summary budget and the inline net. | 4,096 – 10,000,000 |
+| `max_output_tokens` | Sent as `max_tokens` on that model's chat and summary calls; reserved out of the window. | ≥ 256, ≤ `context_window` when both set |
+
+- In both serializers (incl. the reveal one Autobot reads); carried on
+  `LLMResolution`, so chat, summarizer and Sage all use them.
+- Form: two number fields; blank shows the detected value via a new
+  `GET /api/ai/model-limits/?provider=&model=` (reuses
+  `get_model_context_window`, reports the source).
+- `sagex` keeps working unchanged (optional fields); CLI flags later.
+- Temperature / reasoning effort deliberately left out — prompts aren't tuned
+  for them.
+
+## 9. Work order
+
+1. **Django** — migration `autobot_api/0010` (additive, all optional):
+   `LLMConfig.context_window` / `max_output_tokens`;
+   `UserSettings.summarizer_llm_config`; `Summary` cost + trigger fields.
+   Serializers + validation; messages `?after=`; dashboard summary tokens; tests.
+2. **Autobot** — `LLMResolution` limits; lookup uses the user's value first;
+   `max_tokens` on calls; `conversation/summary_agent.py` (pick model, pieces,
+   resource list, lock, save); background + inline triggers and the load-after-
+   summary history in `chat.py`; `POST /threads/<id>/summarize/`,
+   `GET /model-limits/`; settings `AUTOBOT_SUMMARY_TRIGGER_TOKENS`,
+   `AUTOBOT_SUMMARY_KEEP_TURNS`, `AUTOBOT_SUMMARIZER_MODEL`; tests.
+3. **Client** — BYO form fields + detected hint; Summarizer model picker;
+   Summarize button; summary divider in the thread.
+4. **Docs** — `AGENTS.md`, `autobot.env.example`.
+
+Deploy: Django first (the container runs `migrate` on start — it applies 0010
+to whatever DB it points at), then Autobot, then the client.
+
+## 10. Decisions taken (2026-12-06)
+
+- Personal-model turn with no summarizer chosen → summarize with that chat model.
+- Manual Summarize on the free model ticks one quota use + cooldown; automatic
+  summaries don't tick.
+- Trigger: 20k tokens of post-summary history, last **5 turns** kept whole
+  (user asked for 5 messages + 20k; turns used so a turn is never split).
+- BYO fields: context window + max output only.
+- Huge last-5 turns: compact their tool results oldest first until they fit
+  (user's suggestion) before falling back to an inline summary.

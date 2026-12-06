@@ -1,5 +1,6 @@
 import hmac
 import logging
+import uuid
 from datetime import timedelta
 
 from django.conf import settings as django_settings
@@ -445,6 +446,10 @@ class MessageListCreateView(_ThreadScopedView, generics.ListCreateAPIView):
     Query params on GET:
       • ?page=N           (default 1)
       • ?page_size=N      (default 50, clamped to [1, 200])
+      • ?ordering=        created_at | -created_at
+      • ?after=<id>       only messages newer than that message (of this
+                          thread) — Autobot loads everything after the last
+                          summary's anchor instead of a fixed newest-N.
 
     POST honors idempotency via the optional `client_id` field — repeat
     POSTs with the same value in the same thread return the existing
@@ -486,7 +491,28 @@ class MessageListCreateView(_ThreadScopedView, generics.ListCreateAPIView):
         if ordering not in ('created_at', '-created_at'):
             ordering = 'created_at'
 
-        qs = self.get_queryset().order_by(ordering)
+        qs = self.get_queryset()
+        after = (request.query_params.get('after') or '').strip()
+        if after:
+            # The anchor is looked up in the same user + thread scope, so an
+            # id from another thread is just "unknown" — no existence leak.
+            try:
+                anchor_id = uuid.UUID(after)
+            except ValueError:
+                anchor_id = None
+            anchor = (
+                qs.filter(id=anchor_id).values('created_at').first()
+                if anchor_id else None
+            )
+            if anchor is None:
+                return api_response(
+                    success=False,
+                    message='Unknown `after` message.',
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                )
+            qs = qs.filter(created_at__gt=anchor['created_at'])
+
+        qs = qs.order_by(ordering)
         response = _paginated_response(
             qs, page, page_size, 'messages', MessageSerializer,
         )
@@ -702,12 +728,34 @@ class UserSettingsView(generics.RetrieveUpdateAPIView):
 #     to avoid an "Unknown/Unknown" bucket dominating early/no-data states.
 
 
-def _bucket_stats(qs):
+def _summary_stats(qs):
+    """Summary rows' cost: totals plus the free / personal split.
+
+    Rows written before the cost fields existed have null tokens and count
+    as 0; their `is_byo` is null, so they're in neither side of the split.
+    """
+    totals = qs.aggregate(
+        summaries=Count('id'),
+        total_tokens=Sum('total_tokens'),
+        prompt_tokens=Sum('prompt_tokens'),
+        completion_tokens=Sum('completion_tokens'),
+        admin_tokens=Sum('total_tokens', filter=Q(is_byo=False)),
+        byo_tokens=Sum('total_tokens', filter=Q(is_byo=True)),
+    )
+    return {key: value or 0 for key, value in totals.items()}
+
+
+def _bucket_stats(qs, summaries=None):
     """Reduce an assistant-message queryset to the dashboard bucket shape.
 
     Single pass over the queryset; the SUMs and COUNT come back from
     Postgres as one aggregate row, and a separate `values().annotate()`
     powers the per-(provider, model_name) breakdown.
+
+    `summaries` (a Summary queryset for the same window) adds what writing
+    conversation summaries cost to the token totals and the free / personal
+    split, and reports it separately as `summaries` / `summary_tokens`.
+    `requests`, `avg_tokens_per_request` and `model_usage` stay about replies.
     """
     totals = qs.aggregate(
         requests=Count('id'),
@@ -742,14 +790,26 @@ def _bucket_stats(qs):
         for row in usage_qs
     ]
 
+    summary = (
+        _summary_stats(summaries) if summaries is not None
+        else dict.fromkeys(
+            ('summaries', 'total_tokens', 'prompt_tokens', 'completion_tokens',
+             'admin_tokens', 'byo_tokens'), 0,
+        )
+    )
+
     return {
         'requests': requests,
-        'total_tokens': total_tokens,
-        'prompt_tokens': totals['prompt_tokens'] or 0,
-        'completion_tokens': totals['completion_tokens'] or 0,
+        'total_tokens': total_tokens + summary['total_tokens'],
+        'prompt_tokens': (totals['prompt_tokens'] or 0) + summary['prompt_tokens'],
+        'completion_tokens': (
+            (totals['completion_tokens'] or 0) + summary['completion_tokens']
+        ),
         'avg_tokens_per_request': avg,
-        'admin_tokens': admin_tokens,
-        'byo_tokens': byo_tokens,
+        'admin_tokens': admin_tokens + summary['admin_tokens'],
+        'byo_tokens': byo_tokens + summary['byo_tokens'],
+        'summaries': summary['summaries'],
+        'summary_tokens': summary['total_tokens'],
         'model_usage': model_usage,
     }
 
@@ -780,10 +840,18 @@ class DashboardView(APIView):
             role=Message.Role.ASSISTANT,
         )
 
+        summaries = Summary.objects.filter(thread__user=request.user)
+
         payload = {
-            'today': _bucket_stats(base.filter(created_at__gte=today_start)),
-            'last_7d': _bucket_stats(base.filter(created_at__gte=week_start)),
-            'all_time': _bucket_stats(base),
+            'today': _bucket_stats(
+                base.filter(created_at__gte=today_start),
+                summaries.filter(created_at__gte=today_start),
+            ),
+            'last_7d': _bucket_stats(
+                base.filter(created_at__gte=week_start),
+                summaries.filter(created_at__gte=week_start),
+            ),
+            'all_time': _bucket_stats(base, summaries),
         }
 
         return api_response(

@@ -1,14 +1,26 @@
-"""autobot_api: Message.intent / .mentions validation and the mention
-search's request handling (no database needed)."""
+"""autobot_api: Message.intent / .mentions validation, the mention search's
+request handling, BYO model limits, summarizer settings, summary cost and the
+dashboard / messages-after plumbing (no database needed)."""
 
+import uuid
+from types import SimpleNamespace
 from unittest import mock
 
 from django.contrib.auth.models import AnonymousUser
 from django.test import SimpleTestCase
+from rest_framework import serializers as drf_serializers
+from rest_framework.response import Response
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from . import views
-from .serializers import MessageSerializer
+from .models import LLMConfig
+from .serializers import (
+    LLMConfigRevealSerializer,
+    LLMConfigSerializer,
+    MessageSerializer,
+    SummarySerializer,
+    UserSettingsSerializer,
+)
 
 
 def _validate(**data):
@@ -132,3 +144,191 @@ class MentionSearchViewTests(SimpleTestCase):
         force_authenticate(request, user=AnonymousUser())
         response = views.MentionSearchView.as_view(throttle_classes=[])(request)
         self.assertIn(response.status_code, (401, 403))
+
+
+# ── BYO model limits ─────────────────────────────────────────────────────────
+
+_NEW_CONFIG = {
+    'name': 'mine', 'provider': 'openai', 'api_key': 'k',
+    'model_name': 'gpt-4o',
+}
+
+
+def _config(data, instance=None):
+    serializer = LLMConfigSerializer(
+        instance=instance, data=data, partial=instance is not None,
+    )
+    return serializer.is_valid(), serializer
+
+
+class LLMConfigLimitTests(SimpleTestCase):
+    def test_limits_are_optional(self):
+        ok, s = _config(dict(_NEW_CONFIG))
+        self.assertTrue(ok, s.errors)
+        self.assertNotIn('context_window', s.validated_data)
+        ok, s = _config({**_NEW_CONFIG, 'context_window': None, 'max_output_tokens': None})
+        self.assertTrue(ok, s.errors)
+
+    def test_valid_limits_are_kept(self):
+        ok, s = _config({**_NEW_CONFIG, 'context_window': 131072, 'max_output_tokens': 16384})
+        self.assertTrue(ok, s.errors)
+        self.assertEqual(s.validated_data['context_window'], 131072)
+        self.assertEqual(s.validated_data['max_output_tokens'], 16384)
+
+    def test_out_of_range_limits_are_rejected(self):
+        for field, value in (
+            ('context_window', 1000), ('context_window', 20_000_000),
+            ('max_output_tokens', 100), ('context_window', -5),
+        ):
+            ok, s = _config({**_NEW_CONFIG, field: value})
+            self.assertFalse(ok, (field, value))
+            self.assertIn(field, s.errors)
+
+    def test_output_cannot_exceed_window(self):
+        ok, s = _config({**_NEW_CONFIG, 'context_window': 8192, 'max_output_tokens': 16384})
+        self.assertFalse(ok)
+        self.assertIn('max_output_tokens', s.errors)
+
+    def test_patch_checks_against_the_stored_value(self):
+        stored = LLMConfig(
+            name='mine', provider='openai', model_name='gpt-4o',
+            context_window=8192,
+        )
+        ok, s = _config({'max_output_tokens': 16384}, instance=stored)
+        self.assertFalse(ok)
+        self.assertIn('max_output_tokens', s.errors)
+        ok, s = _config({'max_output_tokens': 4096}, instance=stored)
+        self.assertTrue(ok, s.errors)
+
+    def test_reveal_serializer_carries_the_limits(self):
+        # Autobot reads the limits from the reveal response.
+        fields = set(LLMConfigRevealSerializer().fields)
+        self.assertTrue({'context_window', 'max_output_tokens'} <= fields)
+
+
+# ── Summarizer model setting ─────────────────────────────────────────────────
+
+class SummarizerSettingTests(SimpleTestCase):
+    def _serializer(self, user_id=1):
+        request = SimpleNamespace(user=SimpleNamespace(id=user_id, is_authenticated=True))
+        return UserSettingsSerializer(context={'request': request})
+
+    def test_field_is_exposed(self):
+        self.assertIn('summarizer_llm_config', self._serializer().fields)
+
+    def test_own_config_is_accepted_and_none_clears(self):
+        own = SimpleNamespace(user_id=1)
+        self.assertIs(self._serializer().validate_summarizer_llm_config(own), own)
+        self.assertIsNone(self._serializer().validate_summarizer_llm_config(None))
+
+    def test_someone_elses_config_is_rejected(self):
+        with self.assertRaises(drf_serializers.ValidationError):
+            self._serializer().validate_summarizer_llm_config(SimpleNamespace(user_id=2))
+        # The chat-model setting keeps the same rule.
+        with self.assertRaises(drf_serializers.ValidationError):
+            self._serializer().validate_default_llm_config(SimpleNamespace(user_id=2))
+
+
+# ── Summary cost fields ──────────────────────────────────────────────────────
+
+class SummaryCostTests(SimpleTestCase):
+    def test_cost_fields_are_writable(self):
+        fields = SummarySerializer().fields
+        for name in ('trigger', 'provider', 'model_name', 'is_byo',
+                     'prompt_tokens', 'completion_tokens', 'total_tokens'):
+            self.assertIn(name, fields)
+            self.assertFalse(fields[name].read_only, name)
+            self.assertFalse(fields[name].required, name)   # older autobot
+
+    def test_trigger_is_enum_bound(self):
+        field = SummarySerializer().fields['trigger']
+        self.assertEqual(field.run_validation('manual'), 'manual')
+        with self.assertRaises(drf_serializers.ValidationError):
+            field.run_validation('nightly')
+
+
+# ── Dashboard: summary tokens ────────────────────────────────────────────────
+
+def _message_qs(total=1000, prompt=800, completion=200, requests=4, admin=600, byo=400):
+    qs = mock.MagicMock()
+    qs.aggregate.return_value = {
+        'requests': requests, 'total_tokens': total,
+        'prompt_tokens': prompt, 'completion_tokens': completion,
+    }
+    split = {False: admin, True: byo}
+    qs.filter.side_effect = lambda **kw: mock.Mock(
+        aggregate=mock.Mock(return_value={'s': split[kw['is_byo']]}),
+    )
+    qs.exclude.return_value.values.return_value.annotate.return_value \
+        .order_by.return_value = []
+    return qs
+
+
+class DashboardSummaryTests(SimpleTestCase):
+    def test_summary_cost_is_added_to_totals_and_split(self):
+        summaries = mock.MagicMock()
+        summaries.aggregate.return_value = {
+            'summaries': 2, 'total_tokens': 300, 'prompt_tokens': 250,
+            'completion_tokens': 50, 'admin_tokens': 300, 'byo_tokens': None,
+        }
+        bucket = views._bucket_stats(_message_qs(), summaries)
+        self.assertEqual(bucket['total_tokens'], 1300)
+        self.assertEqual(bucket['prompt_tokens'], 1050)
+        self.assertEqual(bucket['completion_tokens'], 250)
+        self.assertEqual(bucket['admin_tokens'], 900)
+        self.assertEqual(bucket['byo_tokens'], 400)
+        self.assertEqual(bucket['summaries'], 2)
+        self.assertEqual(bucket['summary_tokens'], 300)
+        # Per-reply numbers stay about replies.
+        self.assertEqual(bucket['requests'], 4)
+        self.assertEqual(bucket['avg_tokens_per_request'], 250)
+
+    def test_without_summaries_the_shape_is_unchanged(self):
+        bucket = views._bucket_stats(_message_qs())
+        self.assertEqual(bucket['total_tokens'], 1000)
+        self.assertEqual(bucket['summaries'], 0)
+        self.assertEqual(bucket['summary_tokens'], 0)
+
+
+# ── Messages after a given message ───────────────────────────────────────────
+
+class MessagesAfterTests(SimpleTestCase):
+    def _list(self, query, qs):
+        request = APIRequestFactory().get('/api/autobot/threads/t/messages/' + query)
+        force_authenticate(request, user=mock.Mock(is_authenticated=True, pk=1, id=1))
+        view = views.MessageListCreateView.as_view(throttle_classes=[])
+        with mock.patch.object(views.MessageListCreateView, '_get_thread_or_404'), \
+                mock.patch.object(views.MessageListCreateView, 'get_queryset',
+                                  return_value=qs), \
+                mock.patch.object(views, '_paginated_response') as paginate:
+            paginate.return_value = Response({'data': {'total_count': 0}})
+            response = view(request, thread_id='t')
+        return response, paginate
+
+    def test_bad_or_unknown_anchor_is_400(self):
+        qs = mock.MagicMock()
+        response, _ = self._list('?after=not-a-uuid', qs)
+        self.assertEqual(response.status_code, 400)
+        qs.filter.return_value.values.return_value.first.return_value = None
+        response, _ = self._list(f'?after={uuid.uuid4()}', qs)
+        self.assertEqual(response.status_code, 400)
+
+    def test_anchor_limits_to_newer_messages(self):
+        anchor = uuid.uuid4()
+        qs = mock.MagicMock()
+        newer = mock.MagicMock()
+        # 1st filter: the anchor lookup; 2nd: the "newer than" cut.
+        lookup = mock.MagicMock()
+        lookup.values.return_value.first.return_value = {'created_at': 'T0'}
+        qs.filter.side_effect = [lookup, newer]
+        _, paginate = self._list(f'?after={anchor}&ordering=-created_at', qs)
+        self.assertEqual(qs.filter.call_args_list[0].kwargs, {'id': anchor})
+        self.assertEqual(qs.filter.call_args_list[1].kwargs, {'created_at__gt': 'T0'})
+        newer.order_by.assert_called_once_with('-created_at')
+        self.assertIs(paginate.call_args.args[0], newer.order_by.return_value)
+
+    def test_without_after_nothing_is_filtered(self):
+        qs = mock.MagicMock()
+        _, paginate = self._list('', qs)
+        qs.filter.assert_not_called()
+        qs.order_by.assert_called_once_with('created_at')

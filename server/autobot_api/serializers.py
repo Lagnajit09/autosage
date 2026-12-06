@@ -19,6 +19,11 @@ _MENTION_ID_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
 _MENTION_NAME_MAX = 255
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
+# BYO model limits (tokens). Mirrors autobot's context-window lookup floor.
+MIN_CONTEXT_WINDOW = 4_096
+MAX_CONTEXT_WINDOW = 10_000_000
+MIN_OUTPUT_TOKENS = 256
+
 
 def _clean_mention(item):
     """One mention, normalised to the known keys — or a ValidationError."""
@@ -81,11 +86,30 @@ class LLMConfigSerializer(serializers.ModelSerializer):
             'api_version',
             'base_url',
             'system_instruction',
+            'context_window',
+            'max_output_tokens',
             'is_default',
             'created_at',
             'modified_at',
         ]
         read_only_fields = ['id', 'created_at', 'modified_at']
+        extra_kwargs = {
+            # Optional limits: null = let Autobot detect them. Below the
+            # minimum a value is almost certainly a typo, and an absurd one
+            # would let a summary budget run past what any provider accepts.
+            'context_window': {
+                'min_value': MIN_CONTEXT_WINDOW,
+                'max_value': MAX_CONTEXT_WINDOW,
+                'required': False,
+                'allow_null': True,
+            },
+            'max_output_tokens': {
+                'min_value': MIN_OUTPUT_TOKENS,
+                'max_value': MAX_CONTEXT_WINDOW,
+                'required': False,
+                'allow_null': True,
+            },
+        }
 
     def validate(self, attrs):
         # api_key is required on create — but ModelSerializer can't know that
@@ -93,6 +117,18 @@ class LLMConfigSerializer(serializers.ModelSerializer):
         if self.instance is None and not attrs.get('api_key'):
             raise serializers.ValidationError(
                 {'api_key': 'This field is required when creating a new LLM config.'}
+            )
+        # A reply can't be longer than the whole window. Check against the
+        # stored value too, so a PATCH of one field can't break the pair.
+        window = attrs.get(
+            'context_window', getattr(self.instance, 'context_window', None),
+        )
+        output = attrs.get(
+            'max_output_tokens', getattr(self.instance, 'max_output_tokens', None),
+        )
+        if window and output and output > window:
+            raise serializers.ValidationError(
+                {'max_output_tokens': 'Max output can’t be larger than the context window.'}
             )
         return attrs
 
@@ -116,6 +152,8 @@ class LLMConfigRevealSerializer(serializers.ModelSerializer):
             'api_version',
             'base_url',
             'system_instruction',
+            'context_window',
+            'max_output_tokens',
         ]
         read_only_fields = fields
 
@@ -329,6 +367,15 @@ class SummarySerializer(serializers.ModelSerializer):
             'up_to_message',
             'summary_text',
             'summary_tokens',
+            # What producing it cost (written by Autobot; optional so an
+            # older Autobot that doesn't send them still saves summaries).
+            'trigger',
+            'provider',
+            'model_name',
+            'is_byo',
+            'prompt_tokens',
+            'completion_tokens',
+            'total_tokens',
             'created_at',
         ]
         read_only_fields = ['id', 'created_at']
@@ -380,6 +427,7 @@ class UserSettingsSerializer(serializers.ModelSerializer):
         model = UserSettings
         fields = [
             'default_llm_config',
+            'summarizer_llm_config',
             'tone',
             'expertise',
             'language',
@@ -391,6 +439,13 @@ class UserSettingsSerializer(serializers.ModelSerializer):
 
     def validate_default_llm_config(self, value):
         """Reject any FK target that doesn't belong to the requesting user."""
+        return self._own_config(value)
+
+    def validate_summarizer_llm_config(self, value):
+        """Same ownership rule as default_llm_config."""
+        return self._own_config(value)
+
+    def _own_config(self, value):
         if value is None:
             return value
         request = self.context.get('request')

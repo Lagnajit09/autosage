@@ -83,6 +83,13 @@ class LLMConfig(models.Model):
     # ("respond in JSON", "concise answers only", etc.).
     system_instruction = models.TextField(blank=True)
 
+    # Optional model limits the user knows better than Autobot's lookup.
+    # `context_window` (input tokens) sizes the summary budget and overflow
+    # guard; `max_output_tokens` is sent as `max_tokens` and reserved out of
+    # the window. Null = detect automatically. Bounds in the serializer.
+    context_window = models.PositiveIntegerField(null=True, blank=True)
+    max_output_tokens = models.PositiveIntegerField(null=True, blank=True)
+
     # At most one default per user — enforced in save() because a partial
     # unique index would be Postgres-specific and overkill for v1.
     is_default = models.BooleanField(default=False)
@@ -317,11 +324,13 @@ class Message(models.Model):
 class Summary(models.Model):
     """A rolling summary of older Messages in a Thread.
 
-    Created by the summarizer when the in-memory context grows
-    past `AUTOBOT_CONTEXT_TARGET_RATIO * model_context_window`. All messages
-    older than `up_to_message` (exclusive of newer ones) are collapsed into
-    `summary_text`. Persisted in Postgres so context can be re-hydrated
-    from cold Redis without re-summarizing.
+    Written by Autobot's summarizer (`trigger`): in the background after a
+    reply once the history after the last summary passes the summary budget,
+    inline when it would overflow the model, or from the Summarize button.
+    All messages up to and including `up_to_message` are collapsed into
+    `summary_text`; the cost fields record what writing it took. Persisted
+    in Postgres so context can be re-hydrated from cold Redis without
+    re-summarizing.
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -338,6 +347,22 @@ class Summary(models.Model):
 
     summary_text = models.TextField()
     summary_tokens = models.PositiveIntegerField(null=True, blank=True)
+
+    class Trigger(models.TextChoices):
+        AUTO = 'auto', _('Automatic (background)')
+        INLINE = 'inline', _('Inline (before a reply)')
+        MANUAL = 'manual', _('Manual (Summarize button)')
+
+    # What producing the summary cost — same meaning as on Message, so the
+    # dashboard can add it to the usage buckets. Blank/null on rows written
+    # before these fields existed.
+    trigger = models.CharField(max_length=16, choices=Trigger.choices, blank=True)
+    provider = models.CharField(max_length=64, blank=True)
+    model_name = models.CharField(max_length=255, blank=True)
+    is_byo = models.BooleanField(null=True, blank=True)
+    prompt_tokens = models.PositiveIntegerField(null=True, blank=True)
+    completion_tokens = models.PositiveIntegerField(null=True, blank=True)
+    total_tokens = models.PositiveIntegerField(null=True, blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -389,6 +414,18 @@ class UserSettings(models.Model):
             "User's preferred BYO config. If None, Autobot falls back to "
             "admin defaults configured in autobot.env."
         ),
+    )
+
+    # Model that writes conversation summaries. None = a small admin model on
+    # free turns, the chat model itself on personal-model turns. SET_NULL for
+    # the same reason as default_llm_config.
+    summarizer_llm_config = models.ForeignKey(
+        LLMConfig,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='+',
+        help_text="User's BYO config for summaries. If None, Autobot picks.",
     )
 
     tone = models.CharField(
