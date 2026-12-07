@@ -18,6 +18,7 @@ from routers import analytics as analytics_router
 from routers import chat as chat_router
 from routers import docs_chat as docs_chat_router
 from routers import proxy as proxy_router
+from routers import summary as summary_router
 from sage import router as sage_router
 from settings import get_settings
 from throttling import limiter
@@ -91,6 +92,7 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 app.include_router(proxy_router.router)
 app.include_router(chat_router.router)
 app.include_router(analytics_router.router)
+app.include_router(summary_router.router)
 
 # Public, no-Clerk docs assistant for the Docusaurus widget (Pillar A).
 app.include_router(docs_chat_router.router)

@@ -1,22 +1,21 @@
-"""Conversation summarizer.
+"""Conversation-size primitives shared by the chat loop and the summary agent.
 
-Three jobs:
   1. Token accounting via tiktoken's `cl100k_base` (vendor-neutral
      approximation, ±10–20% off per-provider but good enough to gate
      the summarization trigger).
-  2. Pre-compaction: collapse tool messages >2KB to one-line digests
+  2. Model limits: context window lookup (`context_window_for`) and the
+     input budget left after the output reserve.
+  3. Pre-compaction: collapse tool messages >2KB to one-line digests
      in-memory (full content stays in Postgres for audit).
-  3. Summarization: when post-compaction context still exceeds
-     `AUTOBOT_CONTEXT_TARGET_RATIO * model_context_window`, do a
-     separate non-streaming LLM call, persist a Summary row, and
-     replace the old portion of history in-context.
+  4. Loading / saving Summary rows (Django, cached in Redis).
+
+When and how a summary is made lives in `conversation/summary_agent.py`.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
@@ -24,8 +23,7 @@ import tiktoken
 
 from conversation.cache import get_cache
 from conversation.persistence import DjangoUnavailable, get_django_client
-from llm.client import LLMResolution, acomplete
-from llm.prompts import SUMMARIZER_SYSTEM_PROMPT
+from llm.client import LLMResolution
 
 logger = logging.getLogger(__name__)
 
@@ -247,7 +245,7 @@ def _from_litellm_hosts(model: str) -> tuple[int, int] | None:
 
 
 @lru_cache(maxsize=256)
-def _resolve_context_window(provider: str, model: str) -> int:
+def _resolve_context_window(provider: str, model: str) -> tuple[int, str]:
     window = _from_override(provider, model)
     source = "override"
     if window is None:
@@ -266,20 +264,46 @@ def _resolve_context_window(provider: str, model: str) -> int:
         "Context window %s/%s = %d (source=%s)",
         provider or "-", model, window, source,
     )
-    return window
+    return window, source
+
+
+def model_limits(model_name: str, provider: str = "") -> tuple[int, str]:
+    """(context window, where it came from) for a model — the value the
+    personal-model form shows when the user leaves the field blank."""
+    model = (model_name or "").strip()
+    if not model:
+        return _DEFAULT_CONTEXT_WINDOW, "default"
+    return _resolve_context_window((provider or "").lower().strip(), model)
 
 
 def get_model_context_window(model_name: str, provider: str = "") -> int:
-    """Context window used for the summarization budget.
+    """Context window from the automatic lookup (no user override).
 
     `provider` is the Autosage provider (`nvidia_nim`, `openrouter`, …) and
     `model_name` the model id as configured (the resolution's `model_name`,
     NOT the litellm wire model — NVIDIA goes over the wire as `openai/…`).
     """
-    model = (model_name or "").strip()
-    if not model:
-        return _DEFAULT_CONTEXT_WINDOW
-    return _resolve_context_window((provider or "").lower().strip(), model)
+    return model_limits(model_name, provider)[0]
+
+
+def context_window_for(resolution: LLMResolution) -> int:
+    """The window to plan against: the user's own value for a personal
+    model, else the automatic lookup."""
+    if resolution.context_window:
+        return resolution.context_window
+    return get_model_context_window(resolution.model_name, resolution.provider)
+
+
+# Kept free for the reply when the model's max output isn't known: enough for
+# a long answer, never more than a quarter of a small window.
+_DEFAULT_OUTPUT_RESERVE = 8_192
+
+
+def input_budget(resolution: LLMResolution) -> int:
+    """Tokens the prompt may use: the window minus the output reserve."""
+    window = context_window_for(resolution)
+    reserve = resolution.max_output_tokens or min(_DEFAULT_OUTPUT_RESERVE, window // 4)
+    return max(window - min(reserve, window // 2), _MIN_CONTEXT_WINDOW // 2)
 
 
 # Tool messages over this size are digested before being sent to the LLM.
@@ -335,6 +359,16 @@ def _digest_scalar(value: Any) -> str | None:
             text = text[:head] + "…" + text[-tail:]
         return json.dumps(text, ensure_ascii=False)
     return None
+
+
+def digest_tool_result(content: str) -> str:
+    """One-line digest of a tool result (ids, names, statuses, counts)."""
+    return _tool_result_digest(content)
+
+
+def is_digest(content: str) -> bool:
+    """True for a result that is already a digest (or a one-line error)."""
+    return content.startswith(("[tool result compacted", "[tool error"))
 
 
 def _tool_result_digest(content: str) -> str:
@@ -425,6 +459,60 @@ async def load_latest_summary(
     return latest
 
 
+# Every message after the last summary is loaded (the summary agent keeps
+# that near AUTOBOT_SUMMARY_TRIGGER_TOKENS); this is only a safety cap —
+# Django's page maximum.
+HISTORY_MAX_MESSAGES = 200
+
+
+async def load_history(
+    client: Any, thread_id: str, jwt: str, *, after: str = "",
+) -> tuple[int, list[dict[str, Any]]]:
+    """(status, chronological messages after the summary anchor `after`).
+
+    Everything after the last summary — no fixed window, so nothing drops
+    off unsummarized. An unknown anchor (400) falls back to the newest
+    messages; so does an older Django that ignores `after`, which is why the
+    anchor and everything before it are dropped here too.
+    """
+    params = {
+        "page": "1",
+        "page_size": str(HISTORY_MAX_MESSAGES),
+        "ordering": "-created_at",
+    }
+    path = f"/api/autobot/threads/{thread_id}/messages/"
+    status_code, env = 0, None
+    if after:
+        status_code, env = await client.request(
+            method="GET", path=path, jwt=jwt, params={**params, "after": after},
+        )
+        if status_code == 400:
+            logger.warning(
+                "Summary anchor %s unknown in thread %s; loading the newest "
+                "messages", after, thread_id,
+            )
+    if not after or status_code == 400:
+        status_code, env = await client.request(
+            method="GET", path=path, jwt=jwt, params=params,
+        )
+    if status_code != 200:
+        return status_code, []
+    data = (env or {}).get("data") or {}
+    newest_first = data.get("messages", []) if isinstance(data, dict) else []
+    total = data.get("total_count") if isinstance(data, dict) else None
+    if isinstance(total, int) and total > len(newest_first):
+        logger.warning(
+            "Thread %s has %d messages after its summary; loading the newest %d",
+            thread_id, total, len(newest_first),
+        )
+    history = list(reversed(newest_first))
+    if after:
+        ids = [str(m.get("id")) for m in history]
+        if after in ids:
+            history = history[ids.index(after) + 1:]
+    return 200, history
+
+
 async def persist_summary(
     thread_id: str,
     jwt: str,
@@ -432,23 +520,30 @@ async def persist_summary(
     summary_text: str,
     up_to_message_id: str,
     summary_tokens: int,
+    cost: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Write a new Summary row and update the Redis cache.
+
+    `cost` carries what producing it cost — `trigger`, `provider`,
+    `model_name`, `is_byo`, `prompt_tokens`, `completion_tokens`,
+    `total_tokens` (all optional Summary fields, shown on the dashboard).
 
     Returns None on failure — the caller can still proceed with the
     summary in-memory for this turn.
     """
+    payload: dict[str, Any] = {
+        "summary_text": summary_text,
+        "summary_tokens": summary_tokens,
+        "up_to_message": up_to_message_id,
+    }
+    payload.update({k: v for k, v in (cost or {}).items() if v is not None})
     client = get_django_client()
     try:
         s, body = await client.request(
             method="POST",
             path=f"/api/autobot/threads/{thread_id}/summaries/",
             jwt=jwt,
-            json_body={
-                "summary_text": summary_text,
-                "summary_tokens": summary_tokens,
-                "up_to_message": up_to_message_id,
-            },
+            json_body=payload,
         )
     except DjangoUnavailable as e:
         logger.error("Summary persist failed (storage unreachable): %s", e)
@@ -468,80 +563,3 @@ async def persist_summary(
     except Exception as e:
         logger.warning("Failed to update summary cache after persist: %s", e)
     return summary
-
-
-@dataclass(frozen=True)
-class SummaryResult:
-    """A summary plus what producing it cost (for logs / usage accounting)."""
-    text: str
-    provider: str
-    model_name: str
-    prompt_tokens: int
-    completion_tokens: int
-    total_tokens: int
-
-
-async def summarize_to_text(
-    messages: list[dict[str, Any]],
-    resolution: LLMResolution,
-    *,
-    existing_summary: str = "",
-) -> SummaryResult:
-    """Produce a paragraph summary of `messages` via a non-streaming LLM call.
-
-    A non-empty `existing_summary` is merged with the new content so the
-    summary stays coherent across multiple summarization rounds.
-    """
-    if existing_summary:
-        user_prompt = (
-            "Below is an existing summary of the EARLIER conversation, "
-            "followed by NEW messages that continued it. Produce an "
-            "UPDATED summary that incorporates both — preserve all "
-            "ids/names from the existing summary and add what's new.\n\n"
-            f"=== EXISTING SUMMARY ===\n{existing_summary}\n\n"
-            f"=== NEW MESSAGES ===\n{_format_messages_for_summary(messages)}"
-        )
-    else:
-        user_prompt = (
-            "Summarize the following conversation:\n\n"
-            f"{_format_messages_for_summary(messages)}"
-        )
-
-    summary_messages: list[dict[str, Any]] = [
-        {"role": "system", "content": SUMMARIZER_SYSTEM_PROMPT},
-        {"role": "user", "content": user_prompt},
-    ]
-    # Low temperature: avoid creative paraphrasing of UUIDs or counts.
-    result = await acomplete(summary_messages, resolution, temperature=0.2)
-    return SummaryResult(
-        text=result["content"],
-        provider=result.get("provider") or resolution.provider,
-        model_name=result.get("model_name") or resolution.model_name,
-        prompt_tokens=int(result.get("prompt_tokens") or 0),
-        completion_tokens=int(result.get("completion_tokens") or 0),
-        total_tokens=int(result.get("total_tokens") or 0),
-    )
-
-
-def _format_messages_for_summary(messages: list[dict[str, Any]]) -> str:
-    """Render messages as plain text; tag tool calls/results distinctly."""
-    lines: list[str] = []
-    for m in messages:
-        role = (m.get("role") or "?").upper()
-        content = m.get("content") or ""
-        tool_calls = m.get("tool_calls") or []
-        if tool_calls:
-            for tc in tool_calls:
-                if not isinstance(tc, dict):
-                    continue
-                fn = tc.get("function") or {}
-                name = fn.get("name", "?")
-                args = fn.get("arguments", "{}")
-                lines.append(f"[{role} → tool call: {name}({args})]")
-            if content:
-                lines.append(f"[{role}]: {content}")
-        elif role == "TOOL":
-            lines.append(f"[TOOL RESULT]: {content}")
-        else:
-            lines.append(f"[{role}]: {content}")
-    return "\n".join(lines)

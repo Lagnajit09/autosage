@@ -8,6 +8,8 @@ TTL-bearing keys — Celery's broker items (no TTL) are protected.
 Key namespace:
   autobot:thread:<id>:ctx       — JSON-encoded recent-messages window
   autobot:thread:<id>:summary   — plain text rolling summary
+  autobot:thread:<id>:summarizing        — summarizer lock (one run per thread)
+  autobot:thread:<id>:summarize_cooldown — gap between manual summarizes
   autobot:admin_quota:<sub>:<yyyymmdd> — per-user admin-key counter
   autobot:exec_quota:<sub>:<yyyymmdd>  — per-user chat-execution counter
   autobot:docs_quota:<ip>:<yyyymmdd>   — per-IP public-docs-chat counter
@@ -110,6 +112,25 @@ class ConversationCache:
 
     async def invalidate_thread_summary(self, thread_id: str) -> None:
         await self._client.delete(_thread_summary_key(thread_id))
+
+    async def try_claim(self, key: str, ttl: int) -> bool:
+        """SET NX with a TTL: True when this caller now holds `key`.
+
+        Used for the per-thread summarizer lock and the manual-summarize
+        cooldown. Redis errors fail OPEN (True): a duplicate summary costs a
+        little, a stuck lock would stop summaries for the thread.
+        """
+        try:
+            return bool(await self._client.set(key, "1", nx=True, ex=max(1, ttl)))
+        except Exception as e:
+            logger.warning("Redis claim %s unavailable (%s); fail-open", key, e)
+            return True
+
+    async def release(self, key: str) -> None:
+        try:
+            await self._client.delete(key)
+        except Exception as e:
+            logger.warning("Redis release %s failed (%s); TTL will clear it", key, e)
 
     async def incr_admin_quota_for_today(
         self,

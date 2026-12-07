@@ -5,7 +5,9 @@ Per-turn flow:
   2. Persist the user message via Django — also the per-user
      authorization check: `_get_thread_or_404` rejects cross-user
      thread ids with a plain 404 and no data write.
-  3. Fetch thread + history + settings in parallel.
+  3. Fetch thread + settings + latest summary in parallel, then every
+     message after the summary (conversation/summary_agent.py keeps that
+     within the history budget).
   4. Resolve provider chain (BYO single-element or admin primary+fallbacks).
   5. Stream the LLM response, dispatching tools as the model emits them.
   6. Persist the assistant reply.
@@ -34,11 +36,19 @@ from conversation.quota import get_admin_daily_limit
 from conversation.summarizer import (
     count_message_tokens,
     count_tokens,
-    get_model_context_window,
+    load_history,
     load_latest_summary,
-    persist_summary,
     precompact_tool_results,
-    summarize_to_text,
+)
+from conversation.summary_agent import (
+    TRIGGER_INLINE,
+    compact_oldest_first,
+    history_budget,
+    overflow_limit,
+    pick_summarizer,
+    split_foldable,
+    start_background_summary,
+    summarize_history,
 )
 from llm.client import (
     LLMError,
@@ -69,6 +79,7 @@ from llm.context import (
 )
 from llm.mentions import mention_kinds, parse_mentions, render_mentions
 from llm.prompts import (
+    LAST_ROUND_NOTE,
     get_mode_allowed_tools,
     get_panel_allowed_tools,
     get_system_prompt,
@@ -90,9 +101,10 @@ from throttling import limiter
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-# 20 turns × ~150 tokens ≈ 3k tokens — enough memory without bloating
-# prompt cost. The summarizer takes over beyond this window.
-_HISTORY_PAGE_SIZE = 20
+# The streaming path loads every message after the last summary
+# (`load_history`); the non-streaming path (no callers) keeps a fixed
+# newest-N window.
+_POST_MESSAGE_HISTORY = 20
 
 _LLM_ROLES = {"user", "assistant", "system", "tool"}
 
@@ -754,7 +766,7 @@ async def post_message(
                 # returned the thread's OLDEST messages once it passed N.
                 params={
                     "page": "1",
-                    "page_size": str(_HISTORY_PAGE_SIZE),
+                    "page_size": str(_POST_MESSAGE_HISTORY),
                     "ordering": "-created_at",
                 },
             ),
@@ -953,9 +965,9 @@ async def post_message_stream(
         # to call /token-refresh/ if the JWT expires.
         yield sse_stream_start(stream_id, thread_id)
 
-        # History uses `ordering=-created_at`; we reverse to chronological.
+        # The last summary first: the history is everything after it.
         try:
-            (ts, te), (hs, he), (us, ue) = await asyncio.gather(
+            (ts, te), (us, ue), existing_summary = await asyncio.gather(
                 client.request(
                     method="GET",
                     path=f"/api/autobot/threads/{thread_id}/",
@@ -963,19 +975,17 @@ async def post_message_stream(
                 ),
                 client.request(
                     method="GET",
-                    path=f"/api/autobot/threads/{thread_id}/messages/",
-                    jwt=auth_handle.raw_jwt,
-                    params={
-                        "page": "1",
-                        "page_size": str(_HISTORY_PAGE_SIZE),
-                        "ordering": "-created_at",
-                    },
-                ),
-                client.request(
-                    method="GET",
                     path="/api/autobot/settings/",
                     jwt=auth_handle.raw_jwt,
                 ),
+                load_latest_summary(thread_id, auth_handle.raw_jwt),
+            )
+            existing_summary_text = (
+                (existing_summary or {}).get("summary_text") or ""
+            )
+            hs, history_list = await load_history(
+                client, thread_id, auth_handle.raw_jwt,
+                after=str((existing_summary or {}).get("up_to_message") or ""),
             )
         except DjangoUnavailable as e:
             logger.error(
@@ -998,12 +1008,6 @@ async def post_message_stream(
             )
             return
         thread = (te or {}).get("data") or {}
-        history_data = (he or {}).get("data") or {}
-        history_list_raw = (
-            history_data.get("messages", [])
-            if isinstance(history_data, dict) else []
-        )
-        history_list = list(reversed(history_list_raw))
         user_settings = (ue or {}).get("data") or {} if us == 200 else {}
 
         # Returns [byo] for BYO or [primary, ...fallbacks] for admin.
@@ -1026,8 +1030,9 @@ async def post_message_stream(
                 code="llm_unconfigured",
             )
             return
-        # Primary drives context-window math and summarization; fallback
-        # candidates have comparable budgets at the 60% trigger level.
+        # The primary sizes the history budget; fallbacks are admin models
+        # with comparable (or larger) windows, and the budget is well below
+        # any of them.
         resolution = resolutions[0]
 
         # Execution mode is BYO-only — shared-key users can't run real
@@ -1066,97 +1071,77 @@ async def post_message_stream(
                     auth_handle.user_sub, count, daily_limit,
                 )
 
-        # Context-window management: load summary → drop messages it
-        # covers → precompact tool results → outline old write-tool
-        # arguments → maybe summarize older portion if still over budget.
-        existing_summary = await load_latest_summary(thread_id, auth_handle.raw_jwt)
-        existing_summary_text = (
-            (existing_summary or {}).get("summary_text") or ""
-        )
-        if existing_summary:
-            up_to_id = existing_summary.get("up_to_message")
-            if up_to_id:
-                # `up_to_message` is inclusive — keep rows strictly newer.
-                kept: list[dict[str, Any]] = []
-                seen_cutoff = False
-                for m in history_list:
-                    if not seen_cutoff:
-                        if m.get("id") == up_to_id:
-                            seen_cutoff = True
-                        continue
-                    kept.append(m)
-                # If the cutoff was paginated off, keep what we fetched.
-                if seen_cutoff:
-                    history_list = kept
-
+        # History size (conversation/summary_agent.py). Shape it as usual,
+        # then keep it within the budget: oldest tool results are digested
+        # first; turns older than the last KEEP_TURNS are folded into the
+        # summary in the background (this turn doesn't wait) — or inline
+        # when the prompt would come close to overflowing the model.
+        raw_history = history_list
         history_list = _compact_history(history_list)
+        allowed_tools = _effective_allowed_tools(mode, panel)
+        tool_schemas = get_tool_schemas(
+            allowed_names=allowed_tools,
+        )
+        logger.info(
+            "mode=%s panel=%s: advertising %d tool(s)",
+            mode or _DEFAULT_MODE_LABEL, panel or "-", len(tool_schemas),
+        )
+        tool_tokens = _tool_schema_tokens(allowed_tools, tool_schemas)
 
-        # Build a tentative messages list to measure tokens.
-        tentative = _build_llm_messages(
+        budget = history_budget(resolution)
+        keep_turns = settings.AUTOBOT_SUMMARY_KEEP_TURNS
+        history_tokens = count_message_tokens(history_list)
+        if history_tokens > budget:
+            history_list = compact_oldest_first(history_list, budget)
+        foldable = bool(split_foldable(raw_history, keep_turns)[0])
+        prompt_est = count_message_tokens(_build_llm_messages(
             thread, history_list, content,
-            summary_text=existing_summary_text,
-            mode=mode,
-            panel=panel,
-        )
-        context_window = get_model_context_window(
-            resolution.model_name, resolution.provider,
-        )
-        target_tokens = int(
-            context_window * settings.AUTOBOT_CONTEXT_TARGET_RATIO,
-        )
-        current_tokens = count_message_tokens(tentative)
-
-        # Summarize when over budget AND we have more than KEEP_LAST_N
-        # messages (so there's something older to compress).
-        keep_n = settings.AUTOBOT_KEEP_LAST_N
-        if current_tokens > target_tokens and len(history_list) > keep_n:
-            to_summarize = history_list[:-keep_n]
-            recent = history_list[-keep_n:]
-            up_to_msg_id = (to_summarize[-1] or {}).get("id")
+            summary_text=existing_summary_text, mode=mode, panel=panel,
+        )) + tool_tokens
+        summary_action = "none"
+        if prompt_est > overflow_limit(resolution) and foldable:
+            summary_action = "inline"
             try:
-                summary_result = await summarize_to_text(
-                    to_summarize, resolution,
-                    existing_summary=existing_summary_text,
+                outcome = await summarize_history(
+                    thread_id=thread_id,
+                    history=raw_history,
+                    previous_text=existing_summary_text,
+                    keep_turns=keep_turns,
+                    candidates=await pick_summarizer(
+                        resolution, user_settings, jwt=auth_handle.raw_jwt,
+                    ),
+                    trigger=TRIGGER_INLINE,
+                    jwt=lambda: auth_handle.raw_jwt,
                 )
-            except LLMError as e:
-                # Soft-fail — tiktoken estimates are approximate, the
-                # provider may still accept the un-summarized context.
-                logger.warning(
-                    "Summarization LLM call failed; proceeding without: %s",
-                    e,
+            except Exception:
+                # The turn still goes ahead; the provider may accept it.
+                logger.exception("Inline summary failed for thread %s", thread_id)
+                outcome = None
+            if outcome is not None:
+                existing_summary_text = outcome.text
+                history_list = compact_oldest_first(
+                    _compact_history(outcome.remaining), budget,
                 )
             else:
-                new_summary_text = summary_result.text
-                # Persistence failures are non-fatal — we use the new
-                # summary in-memory for THIS turn either way.
-                if up_to_msg_id:
-                    summary_tokens = count_message_tokens(
-                        [{"role": "system", "content": new_summary_text}],
-                    )
-                    await persist_summary(
-                        thread_id, auth_handle.raw_jwt,
-                        summary_text=new_summary_text,
-                        up_to_message_id=up_to_msg_id,
-                        summary_tokens=summary_tokens,
-                    )
-                # The summarizer call's own cost isn't persisted anywhere yet
-                # (Phase 3 adds it to the Summary row) — log it so it's at
-                # least visible.
-                logger.info(
-                    "SUMMARY thread=%s messages=%d context_est=%d "
-                    "target=%d window=%d summary_est=%d prompt=%d "
-                    "completion=%d total=%d provider=%s model=%s byo=%s",
-                    thread_id, len(to_summarize), current_tokens,
-                    target_tokens, context_window,
-                    count_tokens(new_summary_text),
-                    summary_result.prompt_tokens,
-                    summary_result.completion_tokens,
-                    summary_result.total_tokens,
-                    summary_result.provider, summary_result.model_name,
-                    not resolution.is_admin,
-                )
-                existing_summary_text = new_summary_text
-                history_list = recent
+                summary_action = "inline_failed"
+        elif history_tokens > budget and foldable:
+            summary_action = "background"
+            start_background_summary(
+                thread_id=thread_id,
+                history=raw_history,
+                previous_text=existing_summary_text,
+                chat=resolution,
+                user_settings=user_settings,
+                jwt=lambda: auth_handle.raw_jwt,
+            )
+        if summary_action != "none" or history_tokens > budget:
+            logger.info(
+                "HISTORY thread=%s messages=%d tokens=%d budget=%d sent=%d "
+                "prompt_est=%d overflow_at=%d summary=%s",
+                thread_id, len(raw_history), history_tokens, budget,
+                count_message_tokens(history_list), prompt_est,
+                overflow_limit(resolution), summary_action,
+            )
 
         # Tool-call loop. Each iteration streams one LLM call; on
         # tool_calls, dispatch + append results + loop. Exits on a
@@ -1168,15 +1153,6 @@ async def post_message_stream(
             panel=panel,
             new_user_mentions=mentions,
         )
-        allowed_tools = _effective_allowed_tools(mode, panel)
-        tool_schemas = get_tool_schemas(
-            allowed_names=allowed_tools,
-        )
-        logger.info(
-            "mode=%s panel=%s: advertising %d tool(s)",
-            mode or _DEFAULT_MODE_LABEL, panel or "-", len(tool_schemas),
-        )
-        tool_tokens = _tool_schema_tokens(allowed_tools, tool_schemas)
         full_system_prompt = llm_messages[0]["content"]
         plan = _plan_context(
             content,
@@ -1621,6 +1597,13 @@ async def post_message_stream(
         final_resolution = selected_resolution or resolution
         forced_text = ""
         forced_payload: dict[str, Any] | None = None
+        # Say why tools are gone, so the reply wraps up (findings, what's
+        # left, ask to continue) instead of reading as if it stopped midway.
+        # Sent only — never persisted, so history stays a normal turn.
+        llm_messages.append({
+            "role": "user",
+            "content": LAST_ROUND_NOTE.format(rounds=max_rounds),
+        })
         try:
             async for kind, payload in astream_complete(
                 llm_messages, final_resolution, tools=None,

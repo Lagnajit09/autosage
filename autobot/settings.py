@@ -165,6 +165,23 @@ class AutobotSettings(BaseSettings):
     SAGE_CHANGE_RESULT_TIMEOUT_SECONDS: int = 2700
 
     AUTOBOT_CTX_TTL_SECONDS: int = 7200
+    # History budget (conversation/summary_agent.py): the history sent after
+    # the last summary is kept to min(AUTOBOT_SUMMARY_TRIGGER_TOKENS,
+    # AUTOBOT_CONTEXT_TARGET_RATIO × the model's input budget). Over it, turns
+    # older than the last AUTOBOT_SUMMARY_KEEP_TURNS user turns are summarized
+    # in the background (the turn doesn't wait), and meanwhile the oldest tool
+    # results are compacted so the turn still fits.
+    AUTOBOT_SUMMARY_TRIGGER_TOKENS: int = 20_000
+    AUTOBOT_SUMMARY_KEEP_TURNS: int = 5
+    # Summarizer for free (admin) turns when the user hasn't picked their own:
+    # `provider/model` like AUTOBOT_ADMIN_FALLBACKS (the admin chain follows
+    # it). Empty = the admin chain. Personal-model turns without a chosen
+    # summarizer use their own chat model (their chats only go where they chose).
+    AUTOBOT_SUMMARIZER_MODEL: str = "nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b"
+    # One summarizer run per thread at a time (Redis lock TTL), and the gap
+    # between two manual "Summarize" presses on one thread.
+    AUTOBOT_SUMMARY_LOCK_SECONDS: int = 300
+    AUTOBOT_SUMMARY_COOLDOWN_SECONDS: int = 60
     AUTOBOT_CONTEXT_TARGET_RATIO: float = 0.6
     # Context windows for models the lookup can't size (summarizer budget).
     # Comma-separated `model=tokens`; `model` may be `provider/model` (exact)
@@ -172,7 +189,6 @@ class AutobotSettings(BaseSettings):
     #   nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b=262144,gpt-oss-20b=131072
     # Wins over every other source (conversation/summarizer.py).
     AUTOBOT_MODEL_CONTEXT_WINDOWS: str = ""
-    AUTOBOT_KEEP_LAST_N: int = 8
     # Finished turns whose write-tool arguments (workflow nodes/edges, script
     # source) stay verbatim in history; older ones get an outline placeholder
     # (conversation/compaction.py). Results are untouched by this.

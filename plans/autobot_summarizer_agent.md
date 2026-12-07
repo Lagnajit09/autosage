@@ -1,8 +1,8 @@
 # Autobot summarizer agent + BYO model limits
 
 Status: **in progress** (started 2026-12-06) — step 1 (Django) built
-2026-12-06, uncommitted, migration 0010 not applied; steps 2–4 next. Part of
-the dynamic-context work
+2026-12-06, uncommitted, migration 0010 not applied; step 2 (Autobot) built
+2026-12-07, uncommitted; steps 3–4 next. Part of the dynamic-context work
 ("Phase 3"). Goal: long chats stay cheap and lose nothing — without making the
 user wait, and without a small summarizer dropping ids.
 
@@ -50,9 +50,16 @@ user wait, and without a small summarizer dropping ids.
 
 | How | When | User waits? |
 |---|---|---|
-| Background (normal) | After the reply is sent, when §1's trigger holds | No — the next turn uses the new summary |
+| Background (normal) | Alongside the turn whose loaded history trips §1's trigger | No — the next turn uses the new summary |
 | Inline (safety net) | §1's overflow guard, no fresh summary | Yes, rarely |
 | Manual | "Summarize" button in the chat | Spinner, then "Earlier messages summarized" |
+
+Why alongside the turn and not after the reply: Clerk JWTs live ~60 s
+(Django allows 60 s more). While the turn streams, the client keeps the
+stream's token fresh (`/token-refresh/`); once `done` is sent nobody does. A
+job started at turn start saves while the token is still good. It summarizes
+the history the turn loaded (the current turn's own messages aren't needed:
+they're among the kept 5).
 
 ## 3. Which model summarizes
 
@@ -137,6 +144,34 @@ Two optional fields on `LLMConfig`:
 
 Deploy: Django first (the container runs `migrate` on start — it applies 0010
 to whatever DB it points at), then Autobot, then the client.
+
+## 9b. As built (step 2, 2026-12-07)
+
+- `conversation/summary_agent.py` — budgets (`history_budget`,
+  `overflow_limit`), turns (`split_turns`, `split_foldable`),
+  `compact_oldest_first`, resource list (`collect_resources`, block render /
+  split / merge, max 60), pieces (`build_pieces`: whole turns, ≤16k tokens,
+  ≤6 per run, only a turn whose last message has an id can end one),
+  `pick_summarizer`, `summarize_history`, `summarize_locked` (`SummaryBusy`),
+  `start_background_summary`. Logs a `SUMMARY` line per run.
+- `routers/chat.py` — loads thread + settings + latest summary, then every
+  message after its anchor (`summarizer.load_history`, `?after=`; unknown
+  anchor → newest 200; an older Django that ignores `after` is handled by
+  dropping up to the anchor). Over budget → `compact_oldest_first` + start
+  the background job; prompt over `overflow_limit` → inline. `HISTORY` log
+  line when anything happens. `post_message` (no callers) keeps newest-20.
+- Manual summarize keeps the latest **1** turn (the user asked to compress);
+  no-op without anything older; cooldown per thread; free model ticks one use.
+- `GET /model-limits/?provider=&model=` → `{context_window, source}`.
+- `LLMResolution.context_window` / `max_output_tokens` (from the reveal);
+  `max_tokens` is sent only when the model's max output is known.
+- **Last tool round:** when a turn has used `AUTOBOT_MAX_TOOL_ROUNDS`, the
+  one tool-free call now gets `LAST_ROUND_NOTE` (sent, never stored): wrap
+  up with findings, what's left, the next step, and ask whether to continue.
+- Settings: `AUTOBOT_SUMMARY_TRIGGER_TOKENS`, `AUTOBOT_SUMMARY_KEEP_TURNS`,
+  `AUTOBOT_SUMMARIZER_MODEL`, `AUTOBOT_SUMMARY_LOCK_SECONDS`,
+  `AUTOBOT_SUMMARY_COOLDOWN_SECONDS`; `AUTOBOT_KEEP_LAST_N` removed;
+  `AUTOBOT_CONTEXT_TARGET_RATIO` now caps the budget for small windows.
 
 ## 10. Decisions taken (2026-12-06)
 

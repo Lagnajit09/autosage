@@ -208,6 +208,12 @@ class LLMResolution:
     # True for admin-keyed resolutions (subject to fallback chain + quota),
     # False for BYO (final, no fallback or quota).
     is_admin: bool = True
+    # The user's own limits for a personal model (optional LLMConfig fields).
+    # `context_window` wins over every automatic lookup; `max_output_tokens`
+    # is sent as `max_tokens` and reserved out of the window. None = unknown
+    # (always None for admin models).
+    context_window: int | None = None
+    max_output_tokens: int | None = None
 
 
 _ADMIN_PROVIDERS = {"gemini", "groq", "openrouter", "cerebras", "nvidia_nim"}
@@ -412,7 +418,16 @@ def resolve_from_llm_config(config: dict[str, Any]) -> LLMResolution:
         base_url=base_url,
         api_version=api_version,
         is_admin=False,
+        context_window=_positive_int(config.get("context_window")),
+        max_output_tokens=_positive_int(config.get("max_output_tokens")),
     )
+
+
+def _positive_int(value: Any) -> int | None:
+    """An optional limit from Django (validated there; re-checked as data)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
 
 
 async def resolve_for_thread(
@@ -435,16 +450,31 @@ async def resolve_for_thread(
     If the BYO reveal call fails (network, 4xx, 5xx, malformed config),
     we fall back to the admin chain. A stale FK shouldn't break chat.
     """
-    # Imported here to avoid a circular import:
-    # llm.client → conversation.persistence → settings → llm.client.
-    from conversation.persistence import DjangoUnavailable, get_django_client
-
     config_id = (
         thread.get("llm_config")
         or (user_settings or {}).get("default_llm_config")
     )
     if not config_id:
         return resolve_admin_chain()
+
+    resolution = await reveal_llm_config(config_id, jwt=jwt)
+    if resolution is None:
+        return resolve_admin_chain()
+    logger.info(
+        "Using user LLMConfig %s (provider=%s, model=%s)",
+        config_id, resolution.provider, resolution.model_name,
+    )
+    return [resolution]
+
+
+async def reveal_llm_config(config_id: Any, *, jwt: str) -> LLMResolution | None:
+    """Fetch one of the user's LLMConfigs with its key (per request, never
+    cached) and resolve it. None when it can't be used — the caller picks
+    its own fallback. The user's JWT scopes the lookup to their own configs.
+    """
+    # Imported here to avoid a circular import:
+    # llm.client → conversation.persistence → settings → llm.client.
+    from conversation.persistence import DjangoUnavailable, get_django_client
 
     django = get_django_client()
     try:
@@ -454,34 +484,30 @@ async def resolve_for_thread(
             jwt=jwt,
         )
     except DjangoUnavailable as e:
-        logger.warning(
-            "LLMConfig reveal unreachable for id=%s (%s); using admin fallback",
-            config_id, e,
-        )
-        return resolve_admin_chain()
-
+        logger.warning("LLMConfig reveal unreachable for id=%s (%s)", config_id, e)
+        return None
     if status_code != 200:
         logger.warning(
-            "LLMConfig reveal returned HTTP %d for id=%s; using admin fallback",
-            status_code, config_id,
+            "LLMConfig reveal returned HTTP %d for id=%s", status_code, config_id,
         )
-        return resolve_admin_chain()
-
+        return None
     config = (body or {}).get("data") or {}
     try:
-        resolution = resolve_from_llm_config(config)
+        return resolve_from_llm_config(config)
     except LLMError as e:
-        logger.warning(
-            "LLMConfig %s is malformed (%s); using admin fallback",
-            config_id, e,
-        )
-        return resolve_admin_chain()
+        logger.warning("LLMConfig %s is malformed (%s)", config_id, e)
+        return None
 
-    logger.info(
-        "Using user LLMConfig %s (provider=%s, model=%s)",
-        config_id, resolution.provider, resolution.model_name,
-    )
-    return [resolution]
+
+def _output_cap(resolution: LLMResolution, requested: int | None) -> int | None:
+    """`max_tokens` for one call: the request, bounded by the model's limit.
+
+    Only set when something asks for it — admin models with no request keep
+    the provider default (reasoning models spend part of a small cap
+    thinking and return an empty answer).
+    """
+    caps = [c for c in (requested, resolution.max_output_tokens) if c]
+    return min(caps) if caps else None
 
 
 async def acomplete(
@@ -489,8 +515,12 @@ async def acomplete(
     resolution: LLMResolution,
     *,
     temperature: float = 0.7,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Call the LLM and return a normalized dict.
+
+    `max_tokens` caps this call's output (never above the model's own
+    `max_output_tokens`, which applies when it's not given).
 
     Returns:
       {
@@ -518,6 +548,9 @@ async def acomplete(
         completion_kwargs["api_base"] = resolution.base_url
     if resolution.api_version:
         completion_kwargs["api_version"] = resolution.api_version
+    output_cap = _output_cap(resolution, max_tokens)
+    if output_cap:
+        completion_kwargs["max_tokens"] = output_cap
 
     try:
         response = await litellm.acompletion(**completion_kwargs)
@@ -582,6 +615,8 @@ async def astream_complete(
         completion_kwargs["api_base"] = resolution.base_url
     if resolution.api_version:
         completion_kwargs["api_version"] = resolution.api_version
+    if resolution.max_output_tokens:
+        completion_kwargs["max_tokens"] = resolution.max_output_tokens
     if tools:
         completion_kwargs["tools"] = tools
         # Explicit "auto" because the default is provider-dependent.
