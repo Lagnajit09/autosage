@@ -286,6 +286,22 @@ class Message(models.Model):
     # messages without mentions and older rows.
     mentions = models.JSONField(null=True, blank=True)
 
+    class Mode(models.TextChoices):
+        RESEARCH = 'research', _('Research')
+        GENERATION = 'generation', _('Generation')
+        EXECUTION = 'execution', _('Execution')
+
+    # The chat mode the user had selected when sending this message (user
+    # messages only). Display data for the Agent Dashboard — tool access is
+    # decided by autobot per request, never by this column. Blank on older
+    # rows.
+    mode = models.CharField(max_length=16, choices=Mode.choices, blank=True)
+
+    # Tool messages only: the result's size in tokens as sent to the model
+    # (what it adds to every later prompt). Written by autobot; null on older
+    # rows, where the dashboard estimates it from the content length.
+    result_tokens = models.PositiveIntegerField(null=True, blank=True)
+
     # True when the turn was served from the user's BYO LLMConfig.
     # Distinguishes provider="gemini" via admin pool from provider="gemini"
     # via a user-supplied Gemini key — same provider string, different
@@ -347,6 +363,11 @@ class Summary(models.Model):
 
     summary_text = models.TextField()
     summary_tokens = models.PositiveIntegerField(null=True, blank=True)
+    # What this summary took out of the prompt: the previous summary plus the
+    # folded messages, as Autobot would have resent them. `replaced_tokens -
+    # summary_tokens` is the "tokens freed" shown in the chat. Null on rows
+    # from before the field (or from an older Autobot).
+    replaced_tokens = models.PositiveIntegerField(null=True, blank=True)
 
     class Trigger(models.TextChoices):
         AUTO = 'auto', _('Automatic (background)')

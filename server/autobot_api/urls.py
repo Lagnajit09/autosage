@@ -59,6 +59,11 @@ urlpatterns = [
         views.DashboardView.as_view(),
         name='dashboard',
     ),
+    path(
+        'dashboard/activity/',
+        views.DashboardActivityView.as_view(),
+        name='dashboard-activity',
+    ),
 
     # ── "@" mention search (chat composer) ─────────────────────────────────
     path(

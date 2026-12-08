@@ -5,7 +5,9 @@ No Redis, Django or LLM: those are faked per test.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import uuid
 
 import pytest
 from fastapi import FastAPI
@@ -19,6 +21,7 @@ from llm.prompts import LAST_ROUND_NOTE
 from routers import chat
 from routers import summary as summary_router
 from settings import get_settings
+from streaming.stream_registry import get_stream_registry
 
 BYO = LLMResolution(model="p/m", api_key="k", provider="p", model_name="m",
                     is_admin=False, context_window=128_000)
@@ -236,6 +239,22 @@ def test_last_round_note_asks_for_a_wrap_up_and_is_not_stored(monkeypatch):
     assert t.posts[-1]["content"].startswith("Here's what I found")
 
 
+def test_dashboard_data_is_saved_mode_and_tool_result_size(monkeypatch):
+    t = _Turn(monkeypatch, history=[], rounds=[
+        {"tool_calls": [_call("c1", "read_script", {"script_id": "s1"})]},
+        {"content": "done"},
+    ])
+    t.run(mode="research")
+    user = next(p for p in t.posts if p.get("role") == "user")
+    assert user["mode"] == "research"
+    tool = next(p for p in t.posts if p.get("role") == "tool")
+    assert tool["result_tokens"] == chat.count_tokens(tool["content"]) > 0
+    # An unknown mode isn't stored.
+    t = _Turn(monkeypatch, history=[])
+    t.run(mode="turbo")
+    assert "mode" not in next(p for p in t.posts if p.get("role") == "user")
+
+
 # ── POST /threads/<id>/summarize/ ───────────────────────────────────────────
 
 class _Manual:
@@ -243,6 +262,7 @@ class _Manual:
                  cooldown_free=True, outcome="ok", quota_ok=True):
         self.ticks = 0
         self.runs: list[dict] = []
+        self.on_run = None
         manual = self
 
         class FakeClient:
@@ -273,12 +293,15 @@ class _Manual:
 
         async def run(**kw):
             manual.runs.append(kw)
+            if manual.on_run:
+                await manual.on_run(kw)
             if outcome == "busy":
                 raise sa.SummaryBusy("t1")
             if outcome == "fail":
                 return None
             return sa.SummaryOutcome(text="notes", up_to_message_id="x", folded_messages=4,
-                                     remaining=[], saved={"id": "sum-1"}, cost={})
+                                     remaining=[], saved={"id": "sum-1"}, cost={},
+                                     replaced_tokens=5000, freed_tokens=4200)
 
         monkeypatch.setattr(summary_router.limiter, "enabled", False)
         monkeypatch.setattr(summary_router, "get_django_client", lambda: FakeClient())
@@ -289,8 +312,8 @@ class _Manual:
         monkeypatch.setattr(summary_router, "get_admin_daily_limit", limit)
         monkeypatch.setattr(summary_router, "summarize_locked", run)
 
-    def post(self):
-        return _app(summary_router.router).post("/threads/t1/summarize/")
+    def post(self, body=None):
+        return _app(summary_router.router).post("/threads/t1/summarize/", json=body)
 
 
 def test_manual_summarize_with_nothing_new_is_free(monkeypatch):
@@ -307,6 +330,7 @@ def test_manual_summarize_on_the_free_model_ticks_one_use(monkeypatch):
     assert resp.status_code == 200
     assert resp.json()["data"]["summarized"] is True
     assert resp.json()["data"]["summary"] == {"id": "sum-1"}
+    assert resp.json()["data"]["freed_tokens"] == 4200
     assert m.ticks == 1
     assert m.runs[0]["keep_turns"] == 1 and m.runs[0]["trigger"] == "manual"
 
@@ -315,6 +339,49 @@ def test_manual_summarize_with_a_personal_model_does_not_tick(monkeypatch):
     m = _Manual(monkeypatch, history=_history(3), chat_res=BYO)
     assert m.post().status_code == 200
     assert m.ticks == 0
+
+
+def test_manual_summarize_saves_with_the_refreshed_token(monkeypatch):
+    # A slow summarizer can outlive the click's Clerk token; the client
+    # refreshes it through /token-refresh/ under its refresh_id.
+    registry = get_stream_registry()
+    refresh_id = str(uuid.uuid4())
+    seen: list[str] = []
+    m = _Manual(monkeypatch, history=_history(3))
+
+    async def refresh_midway(kw):
+        seen.append(kw["jwt"]())
+        handle = await registry.get(refresh_id)
+        handle.refresh(AuthContext(user_sub="u", raw_jwt="fresh", claims={}))
+        seen.append(kw["jwt"]())
+
+    m.on_run = refresh_midway
+    assert m.post({"refresh_id": refresh_id}).status_code == 200
+    assert seen == ["jwt", "fresh"]
+    assert asyncio.run(registry.get(refresh_id)) is None     # unregistered
+
+
+def test_manual_summarize_without_or_with_a_bad_refresh_id_uses_the_request_token(
+    monkeypatch,
+):
+    for body in (None, {"refresh_id": "not-a-uuid"}, {"refresh_id": 7}):
+        m = _Manual(monkeypatch, history=_history(3))
+        assert m.post(body).status_code == 200
+        assert m.runs[0]["jwt"]() == "jwt"
+
+
+def test_manual_summarize_never_takes_over_a_live_handle(monkeypatch):
+    registry = get_stream_registry()
+    live_id, live = asyncio.run(
+        registry.register(AuthContext(user_sub="other", raw_jwt="theirs", claims={})),
+    )
+    try:
+        m = _Manual(monkeypatch, history=_history(3))
+        assert m.post({"refresh_id": live_id}).status_code == 200
+        assert m.runs[0]["jwt"]() == "jwt"
+        assert asyncio.run(registry.get(live_id)) is live     # left alone
+    finally:
+        asyncio.run(registry.unregister(live_id))
 
 
 @pytest.mark.parametrize("kw,status", [

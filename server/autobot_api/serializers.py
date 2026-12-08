@@ -266,6 +266,8 @@ class MessageSerializer(serializers.ModelSerializer):
             'is_byo',
             'intent',
             'mentions',
+            'mode',
+            'result_tokens',
             'created_at',
         ]
         read_only_fields = ['id', 'created_at']
@@ -327,6 +329,14 @@ class MessageSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 {'mentions': 'Only user messages carry mentions.'}
             )
+        if attrs.get('mode') and role != Message.Role.USER:
+            raise serializers.ValidationError(
+                {'mode': 'Only user messages carry a mode.'}
+            )
+        if attrs.get('result_tokens') is not None and role != Message.Role.TOOL:
+            raise serializers.ValidationError(
+                {'result_tokens': 'Only tool messages carry a result size.'}
+            )
         if role == Message.Role.TOOL:
             tool_call_id = attrs.get('tool_call_id', '')
             if self.instance is not None and not tool_call_id:
@@ -367,6 +377,8 @@ class SummarySerializer(serializers.ModelSerializer):
             'up_to_message',
             'summary_text',
             'summary_tokens',
+            # Prompt tokens it replaced (optional; drives "tokens freed").
+            'replaced_tokens',
             # What producing it cost (written by Autobot; optional so an
             # older Autobot that doesn't send them still saves summaries).
             'trigger',

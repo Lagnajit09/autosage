@@ -13,8 +13,11 @@ thread GET is the ownership check (404 for someone else's thread).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-from typing import Any
+import uuid
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Callable
 
 from fastapi import APIRouter, Depends, Request, status
 from fastapi.responses import JSONResponse
@@ -34,6 +37,7 @@ from conversation.summary_agent import (
 )
 from llm.client import LLMError, resolve_for_thread
 from settings import get_settings
+from streaming.stream_registry import get_stream_registry
 from throttling import limiter
 
 logger = logging.getLogger(__name__)
@@ -53,6 +57,45 @@ def _envelope(
         status_code=status_code,
         content={"success": success, "message": message, "data": data, "errors": None},
     )
+
+
+async def _refresh_id(request: Request) -> str | None:
+    """The client's `refresh_id` (a UUID) from the JSON body, if any."""
+    try:
+        body = json.loads(await request.body() or b"{}")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    raw = body.get("refresh_id") if isinstance(body, dict) else None
+    if not isinstance(raw, str):
+        return None
+    try:
+        return str(uuid.UUID(raw))
+    except ValueError:
+        return None
+
+
+@asynccontextmanager
+async def _fresh_jwt(
+    auth: AuthContext, refresh_id: str | None,
+) -> AsyncIterator[Callable[[], str]]:
+    """A getter for the newest JWT. A summary on a slow (reasoning) model can
+    outlive the Clerk token (~60s + Django's 60s leeway) and then fail to
+    save, so with a `refresh_id` the client keeps it fresh through
+    `/threads/<id>/token-refresh/` (same handle registry as the chat stream,
+    same same-`sub` check). Without one, the request's token is used."""
+    if refresh_id is None:
+        yield lambda: auth.raw_jwt
+        return
+    registry = get_stream_registry()
+    try:
+        _, handle = await registry.register(auth, stream_id=refresh_id)
+    except KeyError:
+        yield lambda: auth.raw_jwt          # id in use: don't hijack it
+        return
+    try:
+        yield lambda: handle.raw_jwt
+    finally:
+        await registry.unregister(refresh_id)
 
 
 @router.post("/threads/{thread_id}/summarize/")
@@ -139,15 +182,16 @@ async def summarize_thread(
                 )
 
     try:
-        outcome = await summarize_locked(
-            thread_id=thread_id,
-            history=history,
-            previous_text=(latest or {}).get("summary_text") or "",
-            keep_turns=_MANUAL_KEEP_TURNS,
-            candidates=candidates,
-            trigger=TRIGGER_MANUAL,
-            jwt=lambda: auth.raw_jwt,
-        )
+        async with _fresh_jwt(auth, await _refresh_id(request)) as jwt:
+            outcome = await summarize_locked(
+                thread_id=thread_id,
+                history=history,
+                previous_text=(latest or {}).get("summary_text") or "",
+                keep_turns=_MANUAL_KEEP_TURNS,
+                candidates=candidates,
+                trigger=TRIGGER_MANUAL,
+                jwt=jwt,
+            )
     except SummaryBusy:
         return _envelope(
             False, "A summary of this chat is already being made.",
@@ -169,6 +213,9 @@ async def summarize_thread(
             "summarized": True,
             "summary": outcome.saved,
             "folded_messages": outcome.folded_messages,
+            # Also on the saved row as replaced_tokens − summary_tokens, but
+            # an older Django drops that field, so send it here too.
+            "freed_tokens": outcome.freed_tokens,
         },
     )
 

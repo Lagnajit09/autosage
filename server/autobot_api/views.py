@@ -6,7 +6,18 @@ from datetime import timedelta
 from django.conf import settings as django_settings
 from django.core.paginator import EmptyPage, Paginator
 from django.db import IntegrityError, transaction
-from django.db.models import Case, Count, IntegerField, Q, Sum, Value, When
+from django.db.models import (
+    BooleanField,
+    Case,
+    CharField,
+    Count,
+    IntegerField,
+    Q,
+    Sum,
+    Value,
+    When,
+)
+from django.db.models.functions import Length, Substr
 from django.utils import timezone
 from pgvector.django import CosineDistance
 from rest_framework import generics, status
@@ -734,19 +745,33 @@ def _summary_stats(qs):
     Rows written before the cost fields existed have null tokens and count
     as 0; their `is_byo` is null, so they're in neither side of the split.
     """
+    # Aliases must not reuse a field name: an alias like `total_tokens`
+    # shadows the column, and the filtered Sum('total_tokens') after it would
+    # then point at the aggregate ("Cannot compute Sum: is an aggregate").
     totals = qs.aggregate(
-        summaries=Count('id'),
-        total_tokens=Sum('total_tokens'),
-        prompt_tokens=Sum('prompt_tokens'),
-        completion_tokens=Sum('completion_tokens'),
-        admin_tokens=Sum('total_tokens', filter=Q(is_byo=False)),
-        byo_tokens=Sum('total_tokens', filter=Q(is_byo=True)),
+        n_summaries=Count('id'),
+        sum_total=Sum('total_tokens'),
+        sum_prompt=Sum('prompt_tokens'),
+        sum_completion=Sum('completion_tokens'),
+        sum_admin=Sum('total_tokens', filter=Q(is_byo=False)),
+        sum_byo=Sum('total_tokens', filter=Q(is_byo=True)),
     )
-    return {key: value or 0 for key, value in totals.items()}
+    return {
+        'summaries': totals['n_summaries'] or 0,
+        'total_tokens': totals['sum_total'] or 0,
+        'prompt_tokens': totals['sum_prompt'] or 0,
+        'completion_tokens': totals['sum_completion'] or 0,
+        'admin_tokens': totals['sum_admin'] or 0,
+        'byo_tokens': totals['sum_byo'] or 0,
+    }
 
 
-def _bucket_stats(qs, summaries=None):
+def _bucket_stats(qs, summaries=None, messages=None):
     """Reduce an assistant-message queryset to the dashboard bucket shape.
+
+    `messages` (the user-message count for the window) adds `messages` and
+    `avg_tokens_per_message`: `requests` counts model calls — one per tool
+    round — so per-message figures are what a person reads as "a request".
 
     Single pass over the queryset; the SUMs and COUNT come back from
     Postgres as one aggregate row, and a separate `values().annotate()`
@@ -800,6 +825,8 @@ def _bucket_stats(qs, summaries=None):
 
     return {
         'requests': requests,
+        'messages': messages or 0,
+        'avg_tokens_per_message': (total_tokens // messages) if messages else 0,
         'total_tokens': total_tokens + summary['total_tokens'],
         'prompt_tokens': (totals['prompt_tokens'] or 0) + summary['prompt_tokens'],
         'completion_tokens': (
@@ -832,27 +859,21 @@ class DashboardView(APIView):
         # counter (T18a) uses the same UTC date boundary in its Redis key
         # name (`yyyymmdd`), so this matches — no drift between the two
         # "today" definitions.
-        today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        week_start = now - timedelta(days=7)
-
         base = Message.objects.filter(
             thread__user=request.user,
             role=Message.Role.ASSISTANT,
         )
-
         summaries = Summary.objects.filter(thread__user=request.user)
+        user_messages = Message.objects.filter(
+            thread__user=request.user, role=Message.Role.USER,
+        )
 
-        payload = {
-            'today': _bucket_stats(
-                base.filter(created_at__gte=today_start),
-                summaries.filter(created_at__gte=today_start),
-            ),
-            'last_7d': _bucket_stats(
-                base.filter(created_at__gte=week_start),
-                summaries.filter(created_at__gte=week_start),
-            ),
-            'all_time': _bucket_stats(base, summaries),
-        }
+        payload = {}
+        for name, start in _span_starts(now).items():
+            window = (lambda qs: qs.filter(created_at__gte=start)) if start else (lambda qs: qs)
+            payload[name] = _bucket_stats(
+                window(base), window(summaries), messages=window(user_messages).count(),
+            )
 
         return api_response(
             success=True,
@@ -860,6 +881,268 @@ class DashboardView(APIView):
             data=payload,
             status_code=status.HTTP_200_OK,
         )
+
+
+def _span_starts(now):
+    """Dashboard windows → start time (None = all time). `today` starts at
+    00:00 UTC — the same boundary as the daily free-quota key in Redis."""
+    return {
+        'today': now.replace(hour=0, minute=0, second=0, microsecond=0),
+        'last_7d': now - timedelta(days=7),
+        'last_30d': now - timedelta(days=30),
+        'all_time': None,
+    }
+
+
+# ── Dashboard activity: per-request detail + tool usage ─────────────────────
+#
+# Built from the rows Autobot already saves for every turn: the user message
+# (time, intent, mode), one assistant row per model call (tokens, tool calls)
+# and one tool row per tool result. Rows are persisted as things happen, so
+# the gap between a tool row and the row before it is how long that tool ran,
+# and the user row → last row gap is how long the whole request took.
+
+ACTIVITY_MAX_REQUESTS = 100
+_MESSAGE_SNIPPET_CHARS = 140
+# Tool rows from before `result_tokens` existed: ~4 chars per token. JSON is
+# a little denser than prose, so this slightly undercounts; flagged as an
+# estimate in the response.
+_CHARS_PER_TOKEN = 4
+_MODES = ('research', 'generation', 'execution')
+
+
+class _Turn:
+    __slots__ = (
+        'row', 'last_at', 'calls', 'prompt', 'completion', 'total',
+        'tools', 'provider', 'model', 'is_byo', 'answered',
+    )
+
+    def __init__(self, row):
+        self.row = row
+        self.last_at = None
+        self.calls = 0
+        self.prompt = self.completion = self.total = 0
+        self.tools: dict[str, list[int]] = {}   # name → [count, errors]
+        self.provider = self.model = ''
+        self.is_byo = False
+        self.answered = False
+
+    def as_dict(self):
+        row = self.row
+        duration = (
+            round((self.last_at - row['created_at']).total_seconds(), 1)
+            if self.last_at else None
+        )
+        return {
+            'id': str(row['id']),
+            'thread_id': str(row['thread_id']),
+            'created_at': row['created_at'].isoformat(),
+            'message': row.get('snippet') or '',
+            'intent': row.get('intent') or None,
+            'mode': row.get('mode') or None,
+            'duration_seconds': duration,
+            'model_calls': self.calls,
+            'prompt_tokens': self.prompt,
+            'completion_tokens': self.completion,
+            'total_tokens': self.total,
+            'tools': [
+                {'name': name, 'count': c, 'errors': e}
+                for name, (c, e) in self.tools.items()
+            ],
+            'provider': self.provider,
+            'model': self.model,
+            'is_byo': self.is_byo,
+            'answered': self.answered,
+        }
+
+
+def _tool_slot():
+    return {
+        'calls': 0, 'errors': 0, 'seconds': 0.0, 'timed': 0,
+        'result_tokens': 0, 'round_tokens': 0.0, 'estimated': False,
+    }
+
+
+def build_activity(rows, now, *, max_requests=ACTIVITY_MAX_REQUESTS):
+    """Today's requests + tool and mode usage per window.
+
+    `rows`: the user's messages as dicts, ordered by (thread, created_at),
+    with `id, thread_id, role, created_at, snippet, intent, mode, tool_calls,
+    tool_call_id, prompt_tokens, completion_tokens, total_tokens,
+    result_tokens, content_len, is_error, provider, model_name, is_byo`.
+
+    Tool tokens come two ways: `result_tokens` — what the result adds to the
+    prompt — and `round_tokens` — the tokens of the model call that chose
+    the tool, split evenly across the tools it called in that round.
+    """
+    spans = _span_starts(now)
+    tools = {name: {} for name in spans}
+    modes = {name: dict.fromkeys((*_MODES, 'unknown'), 0) for name in spans}
+    today_start = spans['today']
+    requests: list[_Turn] = []
+    pending: dict[str, tuple[str, float]] = {}   # tool_call_id → (name, share)
+
+    turn = None
+    thread = None
+    prev_at = None
+
+    def close():
+        if turn is not None and turn.row['created_at'] >= today_start:
+            requests.append(turn)
+
+    def in_spans(at):
+        return [name for name, start in spans.items() if start is None or at >= start]
+
+    for row in rows:
+        at = row['created_at']
+        if row['thread_id'] != thread:
+            close()
+            turn, thread, prev_at = None, row['thread_id'], None
+            pending.clear()
+        role = row['role']
+
+        if role == Message.Role.USER:
+            close()
+            turn = _Turn(row)
+            mode = row.get('mode') or ''
+            for name in in_spans(at):
+                modes[name][mode if mode in _MODES else 'unknown'] += 1
+
+        elif role == Message.Role.ASSISTANT:
+            calls = [tc for tc in (row.get('tool_calls') or []) if isinstance(tc, dict)]
+            share = (row.get('total_tokens') or 0) / len(calls) if calls else 0.0
+            for tc in calls:
+                fn = tc.get('function') if isinstance(tc.get('function'), dict) else {}
+                pending[str(tc.get('id') or '')] = (str(fn.get('name') or 'unknown'), share)
+            if turn is not None:
+                turn.calls += 1
+                turn.prompt += row.get('prompt_tokens') or 0
+                turn.completion += row.get('completion_tokens') or 0
+                turn.total += row.get('total_tokens') or 0
+                turn.provider = row.get('provider') or turn.provider
+                turn.model = row.get('model_name') or turn.model
+                turn.is_byo = bool(row.get('is_byo'))
+                turn.last_at = at
+                if not calls and (row.get('content_len') or 0) > 0:
+                    turn.answered = True
+
+        elif role == Message.Role.TOOL:
+            name, share = pending.pop(str(row.get('tool_call_id') or ''), ('unknown', 0.0))
+            seconds = (at - prev_at).total_seconds() if prev_at else None
+            result_tokens = row.get('result_tokens')
+            estimated = result_tokens is None
+            if estimated:
+                result_tokens = -(-(row.get('content_len') or 0) // _CHARS_PER_TOKEN)
+            error = bool(row.get('is_error'))
+            for span in in_spans(at):
+                slot = tools[span].setdefault(name, _tool_slot())
+                slot['calls'] += 1
+                slot['errors'] += int(error)
+                slot['result_tokens'] += result_tokens
+                slot['round_tokens'] += share
+                slot['estimated'] = slot['estimated'] or estimated
+                if seconds is not None and seconds >= 0:
+                    slot['seconds'] += seconds
+                    slot['timed'] += 1
+            if turn is not None:
+                counts = turn.tools.setdefault(name, [0, 0])
+                counts[0] += 1
+                counts[1] += int(error)
+                turn.last_at = at
+        prev_at = at
+    close()
+
+    requests.sort(key=lambda t: t.row['created_at'], reverse=True)
+    return {
+        'requests_today': [t.as_dict() for t in requests[:max_requests]],
+        'requests_today_total': len(requests),
+        'tools': {
+            span: sorted(
+                (
+                    {
+                        'name': name,
+                        'calls': s['calls'],
+                        'errors': s['errors'],
+                        'avg_seconds': round(s['seconds'] / s['timed'], 2) if s['timed'] else None,
+                        'result_tokens': s['result_tokens'],
+                        'round_tokens': round(s['round_tokens']),
+                        'estimated': s['estimated'],
+                    }
+                    for name, s in slots.items()
+                ),
+                key=lambda t: (-t['calls'], t['name']),
+            )
+            for span, slots in tools.items()
+        },
+        'modes': modes,
+    }
+
+
+class DashboardActivityView(APIView):
+    """GET /api/autobot/dashboard/activity/
+
+    Today's requests (newest first, at most ACTIVITY_MAX_REQUESTS) and tool /
+    mode usage for today, 7 days, 30 days and all time. One pass over the
+    user's messages; only short columns are read (content as a length, a
+    140-char snippet of user messages, and an is-error flag for tool rows).
+    """
+
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [AutobotBurstThrottle, AutobotSustainedThrottle]
+
+    def get(self, request):
+        rows = _activity_rows(Message.objects.filter(thread__user=request.user))
+        # Plain evaluation, not .iterator(): on Postgres that opens a
+        # server-side cursor, which Supabase's transaction-mode pooler drops
+        # between fetches ("cursor … does not exist"). The rows are short
+        # columns only, so fetching them at once is fine.
+        data = build_activity(rows, timezone.now())
+        titles = dict(
+            Thread.objects.filter(
+                user=request.user,
+                id__in={r['thread_id'] for r in data['requests_today']},
+            ).values_list('id', 'title')
+        )
+        for r in data['requests_today']:
+            r['thread_title'] = titles.get(uuid.UUID(r['thread_id']), '')
+        return api_response(
+            success=True,
+            message='Dashboard activity retrieved successfully.',
+            data=data,
+            status_code=status.HTTP_200_OK,
+        )
+
+
+def _activity_rows(messages):
+    """The columns build_activity reads, in (thread, time) order."""
+    return (
+        messages
+            .exclude(role=Message.Role.SYSTEM)
+            .annotate(
+                content_len=Length('content'),
+                snippet=Case(
+                    When(role=Message.Role.USER,
+                         then=Substr('content', 1, _MESSAGE_SNIPPET_CHARS)),
+                    default=Value(''),
+                    output_field=CharField(),
+                ),
+                # Tool errors are stored as {"error": ...} (the dispatcher's
+                # contract), so the JSON starts with that key.
+                is_error=Case(
+                    When(role=Message.Role.TOOL, content__startswith='{"error"',
+                         then=Value(True)),
+                    default=Value(False),
+                    output_field=BooleanField(),
+                ),
+            )
+            .order_by('thread_id', 'created_at')
+            .values(
+                'id', 'thread_id', 'role', 'created_at', 'snippet', 'intent',
+                'mode', 'tool_calls', 'tool_call_id', 'prompt_tokens',
+                'completion_tokens', 'total_tokens', 'result_tokens',
+                'content_len', 'is_error', 'provider', 'model_name', 'is_byo',
+            )
+    )
 
 
 # ── Docs RAG search (Pillar A) ─────────────────────────────────────────────

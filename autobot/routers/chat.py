@@ -108,6 +108,9 @@ _POST_MESSAGE_HISTORY = 20
 
 _LLM_ROLES = {"user", "assistant", "system", "tool"}
 
+# Modes saved on the user message for the Agent Dashboard.
+_STORED_MODES = frozenset({"research", "generation", "execution"})
+
 _WRITE_TOOL_NAMES = {
     "create_script",
     "update_script",
@@ -938,6 +941,10 @@ async def post_message_stream(
         user_payload["intent"] = intent
     if mentions:
         user_payload["mentions"] = mentions
+    # Display data for the Agent Dashboard (which mode the message was sent
+    # in). Only the known values — Django enum-checks it too.
+    if mode in _STORED_MODES:
+        user_payload["mode"] = mode
     try:
         s, user_env = await client.request(
             method="POST",
@@ -1530,7 +1537,8 @@ async def post_message_stream(
 
                 # `default=str` handles datetime/UUID values from Django.
                 result_content = _json.dumps(result, default=str)
-                turn_results.append((fn_name, count_tokens(result_content)))
+                result_tokens = count_tokens(result_content)
+                turn_results.append((fn_name, result_tokens))
                 if fn_name == "read_workflow":
                     read_kinds |= workflow_node_kinds(result_content)
                 tool_msg_payload = {
@@ -1538,6 +1546,8 @@ async def post_message_stream(
                     "content": result_content,
                     "content_type": "text/plain",
                     "tool_call_id": tc_id,
+                    # What this result adds to the prompt (Agent Dashboard).
+                    "result_tokens": result_tokens,
                 }
                 try:
                     ts2, _ = await client.request(

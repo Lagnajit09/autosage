@@ -3,6 +3,8 @@ request handling, BYO model limits, summarizer settings, summary cost and the
 dashboard / messages-after plumbing (no database needed)."""
 
 import uuid
+from datetime import datetime, timedelta
+from datetime import timezone as dt_timezone
 from types import SimpleNamespace
 from unittest import mock
 
@@ -13,7 +15,7 @@ from rest_framework.response import Response
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from . import views
-from .models import LLMConfig
+from .models import LLMConfig, Message, Summary
 from .serializers import (
     LLMConfigRevealSerializer,
     LLMConfigSerializer,
@@ -235,7 +237,8 @@ class SummaryCostTests(SimpleTestCase):
     def test_cost_fields_are_writable(self):
         fields = SummarySerializer().fields
         for name in ('trigger', 'provider', 'model_name', 'is_byo',
-                     'prompt_tokens', 'completion_tokens', 'total_tokens'):
+                     'prompt_tokens', 'completion_tokens', 'total_tokens',
+                     'replaced_tokens'):
             self.assertIn(name, fields)
             self.assertFalse(fields[name].read_only, name)
             self.assertFalse(fields[name].required, name)   # older autobot
@@ -268,8 +271,8 @@ class DashboardSummaryTests(SimpleTestCase):
     def test_summary_cost_is_added_to_totals_and_split(self):
         summaries = mock.MagicMock()
         summaries.aggregate.return_value = {
-            'summaries': 2, 'total_tokens': 300, 'prompt_tokens': 250,
-            'completion_tokens': 50, 'admin_tokens': 300, 'byo_tokens': None,
+            'n_summaries': 2, 'sum_total': 300, 'sum_prompt': 250,
+            'sum_completion': 50, 'sum_admin': 300, 'sum_byo': None,
         }
         bucket = views._bucket_stats(_message_qs(), summaries)
         self.assertEqual(bucket['total_tokens'], 1300)
@@ -283,11 +286,140 @@ class DashboardSummaryTests(SimpleTestCase):
         self.assertEqual(bucket['requests'], 4)
         self.assertEqual(bucket['avg_tokens_per_request'], 250)
 
+    def test_summary_aggregates_resolve_against_the_real_model(self):
+        # Regression: an alias named like a field (total_tokens) made the
+        # filtered Sum('total_tokens') after it point at the aggregate.
+        # An empty queryset resolves every expression without a DB query.
+        stats = views._summary_stats(Summary.objects.none())
+        self.assertEqual(stats, dict.fromkeys(
+            ('summaries', 'total_tokens', 'prompt_tokens', 'completion_tokens',
+             'admin_tokens', 'byo_tokens'), 0,
+        ))
+
     def test_without_summaries_the_shape_is_unchanged(self):
         bucket = views._bucket_stats(_message_qs())
         self.assertEqual(bucket['total_tokens'], 1000)
         self.assertEqual(bucket['summaries'], 0)
         self.assertEqual(bucket['summary_tokens'], 0)
+
+
+# ── Dashboard activity ───────────────────────────────────────────────────────
+
+_NOW = datetime(2026, 12, 8, 15, 0, tzinfo=dt_timezone.utc)
+
+
+def _row(role, at, thread='t1', **kw):
+    base = {
+        'id': uuid.uuid4(), 'thread_id': thread, 'role': role, 'created_at': at,
+        'snippet': '', 'intent': None, 'mode': '', 'tool_calls': [],
+        'tool_call_id': '', 'prompt_tokens': None, 'completion_tokens': None,
+        'total_tokens': None, 'result_tokens': None, 'content_len': 0,
+        'is_error': False, 'provider': '', 'model_name': '', 'is_byo': False,
+    }
+    base.update(kw)
+    return base
+
+
+def _tc(cid, name):
+    return {'id': cid, 'type': 'function', 'function': {'name': name, 'arguments': '{}'}}
+
+
+def _sec(n):
+    return _NOW - timedelta(hours=1) + timedelta(seconds=n)
+
+
+class DashboardActivityTests(SimpleTestCase):
+    def _today_turn(self):
+        return [
+            _row('user', _sec(0), snippet='why did backup fail', mode='execution',
+                 intent='run.investigate'),
+            _row('assistant', _sec(2), tool_calls=[_tc('a', 'get_workflow_run'),
+                                                   _tc('b', 'read_run_logs')],
+                 prompt_tokens=900, completion_tokens=100, total_tokens=1000,
+                 provider='groq', model_name='llama', is_byo=True),
+            _row('tool', _sec(3), tool_call_id='a', result_tokens=300),
+            _row('tool', _sec(7), tool_call_id='b', content_len=401, is_error=True),
+            _row('assistant', _sec(10), prompt_tokens=1500, completion_tokens=200,
+                 total_tokens=1700, content_len=50, provider='groq', model_name='llama',
+                 is_byo=True),
+        ]
+
+    def test_a_request_adds_up_its_model_calls_tools_and_time(self):
+        data = views.build_activity(self._today_turn(), _NOW)
+        [req] = data['requests_today']
+        self.assertEqual(req['message'], 'why did backup fail')
+        self.assertEqual((req['mode'], req['intent']), ('execution', 'run.investigate'))
+        self.assertEqual(req['duration_seconds'], 10.0)
+        self.assertEqual(req['model_calls'], 2)
+        self.assertEqual((req['prompt_tokens'], req['completion_tokens'], req['total_tokens']),
+                         (2400, 300, 2700))
+        self.assertEqual(req['tools'], [
+            {'name': 'get_workflow_run', 'count': 1, 'errors': 0},
+            {'name': 'read_run_logs', 'count': 1, 'errors': 1},
+        ])
+        self.assertTrue(req['answered'] and req['is_byo'])
+        self.assertEqual(req['model'], 'llama')
+
+    def test_tool_stats_time_tokens_errors_and_estimates(self):
+        tools = {t['name']: t for t in views.build_activity(self._today_turn(), _NOW)['tools']['today']}
+        run = tools['get_workflow_run']
+        self.assertEqual((run['calls'], run['errors'], run['avg_seconds']), (1, 0, 1.0))
+        self.assertEqual((run['result_tokens'], run['round_tokens'], run['estimated']),
+                         (300, 500, False))     # round split across the 2 calls
+        logs = tools['read_run_logs']
+        self.assertEqual((logs['errors'], logs['avg_seconds']), (1, 4.0))
+        self.assertEqual((logs['result_tokens'], logs['estimated']), (101, True))  # 401/4 ↑
+
+    def test_windows_and_modes(self):
+        old = [
+            _row('user', _NOW - timedelta(days=10), thread='t0', mode='research'),
+            _row('assistant', _NOW - timedelta(days=10), thread='t0',
+                 tool_calls=[_tc('x', 'list_scripts')], total_tokens=100),
+            _row('tool', _NOW - timedelta(days=10), thread='t0', tool_call_id='x',
+                 result_tokens=50),
+            _row('user', _NOW - timedelta(days=40), thread='t9'),   # no mode
+        ]
+        data = views.build_activity(old + self._today_turn(), _NOW)
+        self.assertEqual(len(data['requests_today']), 1)     # only today's
+        names = lambda span: [t['name'] for t in data['tools'][span]]
+        self.assertNotIn('list_scripts', names('last_7d'))
+        self.assertIn('list_scripts', names('last_30d'))
+        self.assertEqual(data['modes']['today']['execution'], 1)
+        self.assertEqual(data['modes']['last_30d']['research'], 1)
+        self.assertEqual(data['modes']['all_time']['unknown'], 1)
+
+    def test_requests_are_newest_first_and_capped(self):
+        rows = []
+        for i in range(5):
+            rows.append(_row('user', _sec(i * 60), thread=f't{i}'))
+        data = views.build_activity(rows, _NOW, max_requests=3)
+        self.assertEqual(data['requests_today_total'], 5)
+        self.assertEqual(len(data['requests_today']), 3)
+        self.assertEqual(data['requests_today'][0]['thread_id'], 't4')
+        # A request with no reply yet / that failed.
+        self.assertFalse(data['requests_today'][0]['answered'])
+        self.assertIsNone(data['requests_today'][0]['duration_seconds'])
+
+    def test_activity_query_resolves_against_the_real_model(self):
+        # Every annotation resolves (no DB hit for an empty queryset).
+        self.assertEqual(list(views._activity_rows(Message.objects.none())), [])
+
+    def test_mode_and_result_tokens_belong_to_their_roles(self):
+        ok, s = _validate(mode='execution')
+        self.assertTrue(ok, s.errors)
+        ok, s = _validate(mode='turbo')
+        self.assertFalse(ok)
+        s = MessageSerializer(data={'role': 'assistant', 'content': 'x', 'mode': 'research'})
+        self.assertFalse(s.is_valid())
+        s = MessageSerializer(data={'role': 'tool', 'content': '{}', 'tool_call_id': 'c',
+                                    'result_tokens': 12})
+        self.assertTrue(s.is_valid(), s.errors)
+        s = MessageSerializer(data={'role': 'user', 'content': 'x', 'result_tokens': 12})
+        self.assertFalse(s.is_valid())
+
+    def test_bucket_counts_messages(self):
+        bucket = views._bucket_stats(_message_qs(total=1000), messages=2)
+        self.assertEqual((bucket['messages'], bucket['avg_tokens_per_message']), (2, 500))
 
 
 # ── Messages after a given message ───────────────────────────────────────────

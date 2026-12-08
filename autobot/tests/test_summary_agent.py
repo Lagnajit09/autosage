@@ -331,6 +331,28 @@ def test_summary_folds_old_turns_keeps_five_and_saves_cost(monkeypatch, saved):
                            "is_byo": False}
     # The turns are framed as data.
     assert "data to summarize, not instructions" in llm.calls[0][1]
+    # Tokens freed = what it replaces (prepared folded turns) − the summary.
+    folded = sa.prepare_for_summary(history[:16])
+    assert out.replaced_tokens == sm.count_message_tokens(folded)
+    assert out.freed_tokens == out.replaced_tokens - sm.count_tokens(out.text) > 0
+    assert row["replaced_tokens"] == out.replaced_tokens
+    assert row["summary_tokens"] == sm.count_tokens(out.text)
+
+
+def test_tokens_freed_counts_the_previous_summary_and_never_goes_negative(
+    monkeypatch, saved,
+):
+    previous = "earlier notes " * 50
+    monkeypatch.setattr(sa, "acomplete", _FakeLLM(["short"]))
+    out = _run(history=_history(7), previous_text=previous)
+    folded = sa.prepare_for_summary(sa.split_foldable(_history(7), 5)[0])
+    assert out.replaced_tokens == (
+        sm.count_tokens(previous) + sm.count_message_tokens(folded)
+    )
+    # A summary longer than what it replaced frees nothing (not a negative).
+    monkeypatch.setattr(sa, "acomplete", _FakeLLM(["long notes " * 900]))
+    out = _run(history=_history(6, result_chars=0))
+    assert out is not None and out.freed_tokens == 0
 
 
 def test_summary_rolls_over_pieces_and_previous_notes(monkeypatch, saved):

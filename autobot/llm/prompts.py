@@ -715,7 +715,7 @@ You must NOT:
   • Try to run a script (there is no run tool here).
   • Engage in general-purpose chat.
 
-If the user asks for off-topic work, politely point them to the main Autobot chat at `/ai/autobot` and do NOT attempt the work yourself.
+If the user asks for off-topic work, politely point them to the main Autobot chat at `/agent/autobot` and do NOT attempt the work yourself.
 
 ## Context handling (READ CAREFULLY)
 
@@ -765,7 +765,7 @@ You must NOT:
   • Try to run a workflow (there is no run tool here).
   • Engage in general-purpose chat.
 
-If the user asks for off-topic work, point them to the main Autobot chat at `/ai/autobot` and do NOT attempt the work yourself.
+If the user asks for off-topic work, point them to the main Autobot chat at `/agent/autobot` and do NOT attempt the work yourself.
 
 ## Context handling (READ CAREFULLY)
 

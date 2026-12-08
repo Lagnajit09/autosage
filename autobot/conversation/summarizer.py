@@ -520,13 +520,16 @@ async def persist_summary(
     summary_text: str,
     up_to_message_id: str,
     summary_tokens: int,
+    replaced_tokens: int | None = None,
     cost: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Write a new Summary row and update the Redis cache.
 
-    `cost` carries what producing it cost — `trigger`, `provider`,
-    `model_name`, `is_byo`, `prompt_tokens`, `completion_tokens`,
-    `total_tokens` (all optional Summary fields, shown on the dashboard).
+    `replaced_tokens` is what the summary takes out of the prompt (shown as
+    "tokens freed" in the chat). `cost` carries what producing it cost —
+    `trigger`, `provider`, `model_name`, `is_byo`, `prompt_tokens`,
+    `completion_tokens`, `total_tokens` (all optional Summary fields, shown on
+    the dashboard). An older Django ignores fields it doesn't know.
 
     Returns None on failure — the caller can still proceed with the
     summary in-memory for this turn.
@@ -536,6 +539,8 @@ async def persist_summary(
         "summary_tokens": summary_tokens,
         "up_to_message": up_to_message_id,
     }
+    if replaced_tokens is not None:
+        payload["replaced_tokens"] = replaced_tokens
     payload.update({k: v for k, v in (cost or {}).items() if v is not None})
     client = get_django_client()
     try:

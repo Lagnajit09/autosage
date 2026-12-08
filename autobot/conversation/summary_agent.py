@@ -513,6 +513,11 @@ class SummaryOutcome:
     remaining: list[dict[str, Any]]          # history after the anchor
     saved: dict[str, Any] | None             # the persisted row (None = not saved)
     cost: dict[str, Any]
+    # Prompt tokens the summary takes the place of (previous summary + the
+    # folded messages as the chat would resend them), and that minus the new
+    # summary — the "tokens freed" the chat shows.
+    replaced_tokens: int = 0
+    freed_tokens: int = 0
 
 
 def _lock_key(thread_id: str) -> str:
@@ -640,6 +645,13 @@ async def summarize_history(
 
     ids = [str(m.get("id")) for m in history]
     remaining = history[ids.index(up_to) + 1:] if up_to in ids else []
+    # `covered` is the prepared copy (big results digested, write payloads
+    # outlined) — what the chat resends for turns this old, so it's the
+    # honest "before". The chat's own oldest-first compaction can make the
+    # real saving a little smaller; the client says "about".
+    summary_tokens = count_tokens(text)
+    replaced_tokens = count_tokens(previous_text) + count_message_tokens(covered)
+    freed_tokens = max(0, replaced_tokens - summary_tokens)
     cost.update({
         "trigger": trigger,
         "provider": winner.provider,
@@ -652,15 +664,17 @@ async def summarize_history(
             thread_id, jwt(),
             summary_text=text,
             up_to_message_id=up_to,
-            summary_tokens=count_tokens(text),
+            summary_tokens=summary_tokens,
+            replaced_tokens=replaced_tokens,
             cost=cost,
         )
     logger.info(
         "SUMMARY thread=%s trigger=%s folded=%d pieces=%d resources=%d "
-        "summary_est=%d prompt=%d completion=%d total=%d provider=%s "
-        "model=%s byo=%s saved=%s",
+        "summary_est=%d replaced_est=%d freed_est=%d prompt=%d completion=%d "
+        "total=%d provider=%s model=%s byo=%s saved=%s",
         thread_id, trigger, len(covered), len(pieces), len(resources),
-        count_tokens(text), cost["prompt_tokens"], cost["completion_tokens"],
+        summary_tokens, replaced_tokens, freed_tokens,
+        cost["prompt_tokens"], cost["completion_tokens"],
         cost["total_tokens"], winner.provider, winner.model_name,
         not winner.is_admin, saved is not None,
     )
@@ -671,6 +685,8 @@ async def summarize_history(
         remaining=remaining,
         saved=saved,
         cost=cost,
+        replaced_tokens=replaced_tokens,
+        freed_tokens=freed_tokens,
     )
 
 

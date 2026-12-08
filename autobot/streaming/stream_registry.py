@@ -74,10 +74,19 @@ class StreamRegistry:
         self._handles: dict[str, AuthHandle] = {}
         self._lock = asyncio.Lock()
 
-    async def register(self, auth: AuthContext) -> tuple[str, AuthHandle]:
-        stream_id = str(uuid.uuid4())
+    async def register(
+        self, auth: AuthContext, stream_id: str | None = None,
+    ) -> tuple[str, AuthHandle]:
+        """`stream_id` may come from the client (a long non-streaming request
+        like manual Summarize, where the client needs the id before the
+        response). Such an id must not replace a live handle — KeyError. A
+        guessed id is harmless: refresh still requires the same `sub`."""
         handle = AuthHandle(auth)
         async with self._lock:
+            if stream_id is None:
+                stream_id = str(uuid.uuid4())
+            elif stream_id in self._handles:
+                raise KeyError(stream_id)
             self._handles[stream_id] = handle
         return stream_id, handle
 
