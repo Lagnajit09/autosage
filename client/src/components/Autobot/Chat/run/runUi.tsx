@@ -64,7 +64,7 @@ export const StatusPill = ({
 
 /** mm:ss elapsed badge (monospace) — matches ExecutionTerminal's footer. */
 export const ElapsedBadge = ({ seconds }: { seconds: number }) => (
-  <span className="font-mono tabular-nums text-gray-500 dark:text-gray-400">
+  <span className="font-mono tabular-nums text-ui-ink-3">
     {formatElapsed(seconds)}
   </span>
 );
@@ -86,12 +86,12 @@ export const NodeProgress = ({ total, statuses, className }: NodeProgressProps) 
   const pct = (n: number) => `${(n / total) * 100}%`;
   return (
     <div className={cn("flex flex-col gap-1", className)}>
-      <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-gray-200 dark:bg-gray-700">
-        <div className="bg-emerald-500 transition-all" style={{ width: pct(done) }} />
-        <div className="bg-red-500 transition-all" style={{ width: pct(failed) }} />
-        <div className="bg-gray-400 transition-all" style={{ width: pct(skipped) }} />
+      <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-ui-line">
+        <div className="bg-ui-ok transition-all" style={{ width: pct(done) }} />
+        <div className="bg-ui-bad transition-all" style={{ width: pct(failed) }} />
+        <div className="bg-ui-ink-3/50 transition-all" style={{ width: pct(skipped) }} />
       </div>
-      <span className="text-[11px] text-gray-500 dark:text-gray-400">
+      <span className="text-[11px] text-ui-ink-3">
         {settled}/{total} nodes
         {failed > 0 ? ` · ${failed} failed` : ""}
         {skipped > 0 ? ` · ${skipped} skipped` : ""}

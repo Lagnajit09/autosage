@@ -16,6 +16,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { DocsLink } from "@/components/DocsLink";
 import type { LLMConfig } from "@/lib/api/autobot";
 
 interface ModelPickerProps {
@@ -71,35 +72,36 @@ export const ModelPicker = ({
       <DropdownMenuTrigger asChild disabled={disabled}>
         <button
           type="button"
-          className="inline-flex items-center gap-1.5 rounded-full border border-gray-300 dark:border-gray-700 bg-white/60 dark:bg-gray-800/40 px-3 py-1 text-xs font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700/60 transition-colors disabled:opacity-50 disabled:cursor-not-allowed max-w-[260px]"
+          className="inline-flex items-center gap-1.5 rounded-full border border-ui-line bg-ui-panel px-3 py-1 text-xs font-medium text-ui-ink-2 hover:bg-ui-hover hover:text-ui-ink transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40 disabled:opacity-50 disabled:cursor-not-allowed max-w-[260px]"
           title={triggerLabel}
         >
-          <Sparkles className="h-3 w-3 shrink-0" />
+          <Sparkles className="h-3 w-3 shrink-0 text-ui-accent" />
           <span className="truncate">{triggerLabel}</span>
           <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent
         align="end"
-        className="w-[300px] dark:bg-[#262626] border-gray-200 dark:border-gray-700"
+        className="w-[300px] rounded-lg bg-ui-raised border-ui-line text-ui-ink shadow-lg"
       >
-        <DropdownMenuLabel className="text-xs font-medium text-gray-500 dark:text-gray-400">
+        <DropdownMenuLabel className="text-xs font-medium text-ui-ink-3">
           Model for this chat
         </DropdownMenuLabel>
-        <div className="px-2 pb-2 text-[10px] leading-snug text-gray-500 dark:text-gray-400">
-          Per-chat choice. To change your global default, open Customize.
+        <div className="px-2 pb-2 text-[10px] leading-snug text-ui-ink-3">
+          Per-chat choice. To change your global default, open Customize.{" "}
+          <DocsLink to="personalModels">Personal models</DocsLink>
         </div>
         <DropdownMenuItem
           onClick={() => onChange(null)}
           className={`cursor-pointer text-sm ${
             selectedConfigId === null
-              ? "bg-purple-50 dark:bg-purple-900/30 text-purple-700 dark:text-purple-300"
-              : "text-gray-800 dark:text-gray-200 dark:hover:bg-gray-700/60"
+              ? "bg-ui-accent-soft text-ui-accent-ink focus:bg-ui-accent-soft focus:text-ui-accent-ink"
+              : "text-ui-ink-2 focus:bg-ui-hover focus:text-ui-ink"
           }`}
         >
           <div className="flex flex-col">
             <span className="font-medium">Default</span>
-            <span className="text-[11px] text-gray-500 dark:text-gray-400">
+            <span className="text-[11px] text-ui-ink-3">
               {userDefault
                 ? `Uses ${formatConfigLabel(userDefault)}`
                 : "Uses the system's free LLM models"}
@@ -108,7 +110,7 @@ export const ModelPicker = ({
         </DropdownMenuItem>
 
         {configs.length > 0 && (
-          <DropdownMenuSeparator className="dark:bg-gray-600" />
+          <DropdownMenuSeparator className="bg-ui-line" />
         )}
 
         {configs.map((config) => (
@@ -117,13 +119,13 @@ export const ModelPicker = ({
             onClick={() => onChange(config.id)}
             className={`cursor-pointer text-sm ${
               selectedConfigId === config.id
-                ? "bg-purple-50 dark:bg-purple-900/30 text-purple-700 dark:text-purple-300"
-                : "text-gray-800 dark:text-gray-200 dark:hover:bg-gray-700/60"
+                ? "bg-ui-accent-soft text-ui-accent-ink focus:bg-ui-accent-soft focus:text-ui-accent-ink"
+                : "text-ui-ink-2 focus:bg-ui-hover focus:text-ui-ink"
             }`}
           >
             <div className="flex flex-col">
               <span className="font-medium">{config.name}</span>
-              <span className="text-[11px] text-gray-500 dark:text-gray-400 truncate">
+              <span className="text-[11px] text-ui-ink-3 truncate">
                 {PROVIDER_LABELS[config.provider] || config.provider} ·{" "}
                 {config.model_name.split("/").pop() || config.model_name}
               </span>
@@ -132,7 +134,7 @@ export const ModelPicker = ({
         ))}
 
         {configs.length === 0 && (
-          <div className="px-2 py-2 text-xs text-gray-500 dark:text-gray-400">
+          <div className="px-2 py-2 text-xs text-ui-ink-3">
             No personal keys yet. Add one in Customize → LLM Keys.
           </div>
         )}

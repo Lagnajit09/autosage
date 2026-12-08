@@ -16,6 +16,8 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { DocsLink } from "@/components/DocsLink";
+import type { DocsTopic } from "@/lib/docs";
 
 export type ChatMode = "research" | "generation" | "execution";
 
@@ -77,7 +79,7 @@ const InputTypeGroup: React.FC<InputTypeGroupProps> = ({
   executionEnabled = false,
 }) => {
   return (
-    <div className="flex items-center bg-[#efe9f3] dark:bg-[#170f2085] rounded-lg shadow-sm border border-[#d9cde0] dark:border-[#27073a52] w-fit">
+    <div className="flex items-center rounded-lg border border-ui-line bg-ui-sunken p-0.5 w-fit">
       {BUTTONS.map(
         ({
           id,
@@ -110,12 +112,12 @@ const InputTypeGroup: React.FC<InputTypeGroupProps> = ({
                   className={`flex items-center gap-2 px-4 py-2 rounded-lg transition-all
                     ${
                       active
-                        ? "bg-white dark:bg-[#5e3e732b] text-[#1b267a] shadow-md"
-                        : "text-[#8d70b4] hover:text-[#83269d] dark:hover:text-[#c89bff]"
+                        ? "bg-ui-panel text-ui-ink shadow-sm"
+                        : "text-ui-ink-3 hover:text-ui-ink"
                     }
                     ${
                       showLock
-                        ? "opacity-50 cursor-not-allowed hover:text-[#8d70b4] dark:hover:text-[#8d70b4]"
+                        ? "opacity-50 cursor-not-allowed hover:text-ui-ink-3"
                         : disabled
                           ? "opacity-60 cursor-not-allowed"
                           : ""
@@ -129,14 +131,14 @@ const InputTypeGroup: React.FC<InputTypeGroupProps> = ({
                     <Icon
                       size={18}
                       strokeWidth={2}
-                      className={active ? "text-[#9128b1]" : ""}
+                      className={active ? "text-ui-accent" : ""}
                     />
                   )}
                 </button>
               </TooltipTrigger>
               <TooltipContent
                 side="bottom"
-                className="rounded-xl bg-gray-100 dark:bg-gray-800 shadow-md border-2 border-gray-200 dark:border-gray-700"
+                className="rounded-xl border border-ui-line bg-ui-raised shadow-lg"
               >
                 <TooltipContentBox
                   label={label}
@@ -145,6 +147,13 @@ const InputTypeGroup: React.FC<InputTypeGroupProps> = ({
                   status={status}
                   statusOk={!showLock}
                   tag="Chat Mode"
+                  docs={
+                    byoLocked
+                      ? { to: "personalModels", label: "Add a personal model" }
+                      : id === "execution"
+                        ? { to: "executionCopilot", label: "Execution guide" }
+                        : { to: "modes", label: "About modes" }
+                  }
                 />
               </TooltipContent>
             </Tooltip>
@@ -164,6 +173,9 @@ interface TooltipContentBoxProps {
   status?: string;
   statusOk?: boolean;
   tag?: string;
+  /** Docs link at the end of the description (Radix tooltips stay open
+   * while hovered, so it's clickable). */
+  docs?: { to: DocsTopic; label: string };
 }
 
 const TooltipContentBox = ({
@@ -173,17 +185,18 @@ const TooltipContentBox = ({
   status,
   statusOk = true,
   tag,
+  docs,
 }: TooltipContentBoxProps) => {
   return (
-    <div className="bg-transparent text-gray-900 dark:text-gray-100 p-3 rounded-lg w-[220px]">
+    <div className="bg-transparent text-ui-ink p-3 rounded-lg w-[220px]">
       <div className="flex items-center justify-between mb-1">
         <span className="text-sm font-medium">{label}</span>
         {status && (
           <div
             className={`flex items-center gap-1 text-xs ${
               statusOk
-                ? "text-emerald-600 dark:text-[#8ef0a0]"
-                : "text-amber-600 dark:text-amber-400"
+                ? "text-ui-ok"
+                : "text-ui-warn"
             }`}
           >
             {statusOk ? (
@@ -195,18 +208,24 @@ const TooltipContentBox = ({
           </div>
         )}
       </div>
-      <p className="text-xs text-gray-600 dark:text-gray-400 leading-snug">
+      <p className="text-xs text-ui-ink-2 leading-snug">
         {short}
       </p>
 
-      <div className="h-px my-2 bg-gray-200 dark:bg-[#2e2e2e]" />
+      <div className="h-px my-2 bg-ui-line" />
 
-      <p className="text-[11px] text-gray-700 dark:text-gray-300">
+      <p className="text-[11px] text-ui-ink-2">
         {description}
+        {docs && (
+          <>
+            {" "}
+            <DocsLink to={docs.to}>{docs.label}</DocsLink>
+          </>
+        )}
       </p>
 
       {tag && (
-        <div className="mt-2 text-[10px] text-purple-700 dark:text-purple-300 uppercase tracking-wide">
+        <div className="mt-2 text-[10px] text-ui-accent-ink uppercase tracking-wide">
           {tag}
         </div>
       )}

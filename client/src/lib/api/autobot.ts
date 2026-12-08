@@ -8,7 +8,7 @@
  * `apiRequest`'s JSON-returning shape).
  */
 
-import { apiRequest } from "../api-client";
+import { API_BASE_URL, apiRequest } from "../api-client";
 
 const AI_BASE = "/api/ai";
 const DJANGO_BASE = "/api/autobot";
@@ -39,10 +39,19 @@ export interface LLMConfig {
   api_version: string;
   base_url: string;
   system_instruction: string;
+  /** Input tokens the model accepts. null = Autobot detects it. */
+  context_window?: number | null;
+  /** Longest reply, sent as `max_tokens`. null = provider default. */
+  max_output_tokens?: number | null;
   is_default: boolean;
   created_at: string;
   modified_at: string;
 }
+
+/** Mirrors Django's LLMConfigSerializer bounds (serializers.py). */
+export const MIN_CONTEXT_WINDOW = 4_096;
+export const MAX_CONTEXT_WINDOW = 10_000_000;
+export const MIN_OUTPUT_TOKENS = 256;
 
 /** Returned ONLY by `POST /llm-configs/<id>/reveal/`. The decrypted
  * `api_key` must NOT be persisted or logged client-side. */
@@ -65,6 +74,8 @@ export interface LLMConfigCreateBody {
   api_version?: string;
   base_url?: string;
   system_instruction?: string;
+  context_window?: number | null;
+  max_output_tokens?: number | null;
   is_default?: boolean;
 }
 
@@ -150,12 +161,20 @@ export interface AutobotSummary {
   up_to_message: string;
   summary_text: string;
   summary_tokens: number | null;
+  /** Prompt tokens it replaced (previous summary + folded messages);
+   * `replaced_tokens − summary_tokens` = tokens freed. Null on older rows. */
+  replaced_tokens?: number | null;
+  /** How it was made: "auto" (background), "inline" (before a reply) or
+   * "manual" (the Summarize button). Absent on older rows. */
+  trigger?: string;
   created_at: string;
 }
 
 /** Mirrors `autobot_api.models.UserSettings`. */
 export interface UserSettings {
   default_llm_config: string | null;
+  /** Personal model that writes summaries. null = Autobot picks. */
+  summarizer_llm_config?: string | null;
   tone: AutobotTone;
   expertise: AutobotExpertise;
   language: string;
@@ -168,6 +187,7 @@ export type UserSettingsUpdateBody = Partial<
   Pick<
     UserSettings,
     | "default_llm_config"
+    | "summarizer_llm_config"
     | "tone"
     | "expertise"
     | "language"
@@ -423,15 +443,131 @@ export const createSummary = async (
   return response.data;
 };
 
+/** Prompt tokens a summary saves per message from here on, or null when the
+ * row predates the measurement. */
+export const summaryFreedTokens = (summary: AutobotSummary): number | null =>
+  summary.replaced_tokens == null
+    ? null
+    : Math.max(0, summary.replaced_tokens - (summary.summary_tokens ?? 0));
+
+/** The summary Autobot currently works from (Django lists newest first), or
+ * null when the chat has none. Older summaries are folded into the newest. */
+export const getLatestSummary = async (
+  token: string,
+  threadId: string,
+): Promise<AutobotSummary | null> => {
+  const page = await listSummaries(token, threadId, 1, 1);
+  return page.summaries?.[0] ?? null;
+};
+
+// ── Summarize button + model limits ─────────────────────────────────
+// Raw fetch, not `apiRequest`: these answer 429 (cooldown / free quota) and
+// 502 (model trouble) as ordinary outcomes, which `apiRequest` would turn
+// into the full-page /limit-exceeded and /server-error screens.
+
+export class AutobotRequestError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const rawAutobotRequest = async <T>(
+  token: string,
+  path: string,
+  init: RequestInit = {},
+): Promise<T> => {
+  const isJWT = token.split(".").length === 3;
+  const res = await fetch(`${API_BASE_URL}${AI_BASE}${path}`, {
+    ...init,
+    headers: {
+      Authorization: isJWT ? `Bearer ${token}` : token,
+      ...(init.body ? { "Content-Type": "application/json" } : {}),
+    },
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    // Envelope `message` (ours) or slowapi's `error` ("Rate limit exceeded…").
+    const message =
+      (typeof body?.message === "string" && body.message) ||
+      (res.status === 429
+        ? "Too many requests — try again in a minute."
+        : "Something went wrong. Please try again.");
+    throw new AutobotRequestError(message, res.status);
+  }
+  return body?.data as T;
+};
+
+export type SummarizeResult =
+  | {
+      summarized: true;
+      summary: AutobotSummary;
+      folded_messages: number;
+      /** Absent on an older Autobot. */
+      freed_tokens?: number;
+    }
+  | { summarized: false; reason: "nothing_new" };
+
+/** Fold every turn but the latest into the chat's summary now.
+ *
+ * `refreshId` (a UUID) lets the caller keep the server's token fresh while
+ * a slow summarizer runs — post new tokens with `refreshStreamToken(token,
+ * threadId, refreshId)`; without it the save can fail once the click's
+ * Clerk token expires. */
+export const summarizeThread = (
+  token: string,
+  threadId: string,
+  refreshId?: string,
+): Promise<SummarizeResult> =>
+  rawAutobotRequest<SummarizeResult>(
+    token,
+    `/threads/${threadId}/summarize/`,
+    {
+      method: "POST",
+      body: JSON.stringify(refreshId ? { refresh_id: refreshId } : {}),
+    },
+  );
+
+export interface ModelLimits {
+  provider: string;
+  model: string;
+  context_window: number;
+  /** "override" | "litellm" | "table" | "litellm-other-hosts(N)" | "default" */
+  source: string;
+}
+
+/** The context window Autobot would assume when the form field is blank. */
+export const getModelLimits = (
+  token: string,
+  provider: string,
+  model: string,
+  signal?: AbortSignal,
+): Promise<ModelLimits> => {
+  const qs = new URLSearchParams({ provider, model }).toString();
+  return rawAutobotRequest<ModelLimits>(token, `/model-limits/?${qs}`, {
+    signal,
+  });
+};
+
 /** Matches Django's `_bucket_stats` shape. */
 export interface DashboardBucket {
   requests: number;
+  /** Includes what writing conversation summaries cost. */
   total_tokens: number;
   prompt_tokens: number;
   completion_tokens: number;
   avg_tokens_per_request: number;
   admin_tokens: number;
   byo_tokens: number;
+  /** Summaries written in this window and their tokens (web chat only;
+   * absent on older servers). */
+  summaries?: number;
+  summary_tokens?: number;
+  /** Messages you sent in this window (`requests` counts model calls — one
+   * per tool round). Web chat only; absent on older servers. */
+  messages?: number;
+  avg_tokens_per_message?: number;
   model_usage: Array<{
     provider: string;
     model: string;
@@ -447,9 +583,13 @@ export interface AdminQuota {
   remaining: number;
 }
 
+export type DashboardSpan = "today" | "last_7d" | "last_30d" | "all_time";
+
 export interface AutobotDashboardData {
   today: DashboardBucket;
   last_7d: DashboardBucket;
+  /** Absent on servers older than the dashboard redesign. */
+  last_30d?: DashboardBucket;
   all_time: DashboardBucket;
   admin_quota: AdminQuota;
 }
@@ -458,6 +598,69 @@ export const getDashboard = async (
   token: string,
 ): Promise<AutobotDashboardData> => {
   const response = await apiRequest(`${AI_BASE}/dashboard/`, {}, token);
+  return response.data;
+};
+
+/** One message sent today, with everything Autobot did to answer it. */
+export interface DashboardRequest {
+  id: string;
+  thread_id: string;
+  thread_title: string;
+  created_at: string;
+  /** First 140 characters of the message. */
+  message: string;
+  intent: string | null;
+  /** null on messages sent before modes were recorded. */
+  mode: "research" | "generation" | "execution" | null;
+  /** Message → last saved step; null when nothing came back. */
+  duration_seconds: number | null;
+  model_calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  tools: Array<{ name: string; count: number; errors: number }>;
+  provider: string;
+  model: string;
+  is_byo: boolean;
+  /** False when the turn ended without a reply (error, stop, still running). */
+  answered: boolean;
+}
+
+export interface DashboardToolStat {
+  name: string;
+  calls: number;
+  errors: number;
+  avg_seconds: number | null;
+  /** Tokens the results added to the prompt. */
+  result_tokens: number;
+  /** Tokens of the model calls that chose this tool (split per call). */
+  round_tokens: number;
+  /** Some results predate exact counting — estimated from their length. */
+  estimated: boolean;
+}
+
+export type DashboardModeCounts = Record<
+  "research" | "generation" | "execution" | "unknown",
+  number
+>;
+
+export interface DashboardActivity {
+  requests_today: DashboardRequest[];
+  requests_today_total: number;
+  tools: Record<DashboardSpan, DashboardToolStat[]>;
+  modes: Record<DashboardSpan, DashboardModeCounts>;
+}
+
+/** Per-request and per-tool detail (Django direct). Throws on older servers
+ * without the endpoint — the dashboard then hides those cards. */
+export const getDashboardActivity = async (
+  token: string,
+): Promise<DashboardActivity> => {
+  const response = await apiRequest(
+    `${DJANGO_BASE}/dashboard/activity/`,
+    {},
+    token,
+  );
   return response.data;
 };
 

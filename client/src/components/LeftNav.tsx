@@ -70,7 +70,7 @@ export const NavItems = ({ mobile = false }: { mobile?: boolean }) => {
         />
       ),
       label: "AutoBot",
-      onClick: () => navigate("/ai/autobot"),
+      onClick: () => navigate("/agent/autobot"),
     },
     {
       icon: (

@@ -29,11 +29,11 @@ import {
 } from "./runTypes";
 
 const ACCENT_BORDER: Record<RunVisual, string> = {
-  queued: "border-l-gray-300 dark:border-l-gray-600",
-  running: "border-l-blue-400 dark:border-l-blue-500",
-  success: "border-l-emerald-400 dark:border-l-emerald-500",
-  failed: "border-l-red-400 dark:border-l-red-500",
-  cancelled: "border-l-gray-300 dark:border-l-gray-600",
+  queued: "border-l-ui-line-strong",
+  running: "border-l-ui-accent",
+  success: "border-l-ui-ok",
+  failed: "border-l-ui-bad",
+  cancelled: "border-l-ui-line-strong",
 };
 
 interface PanelButtonProps {
@@ -46,7 +46,7 @@ const PanelButton = ({ onClick, icon: Icon, label }: PanelButtonProps) => (
   <button
     type="button"
     onClick={onClick}
-    className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-600 transition-colors hover:border-purple-300 hover:bg-purple-50 hover:text-purple-700 dark:border-gray-700 dark:bg-gray-800/60 dark:text-gray-300 dark:hover:border-purple-700 dark:hover:bg-purple-950/30 dark:hover:text-purple-300"
+    className="inline-flex items-center gap-1.5 rounded-md border border-ui-line bg-ui-panel px-2.5 py-1 text-xs font-medium text-ui-ink-2 transition-colors hover:border-ui-accent/30 hover:bg-ui-accent-soft hover:text-ui-accent-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
   >
     <Icon className="h-3.5 w-3.5" />
     {label}
@@ -81,10 +81,10 @@ export const RunCard = ({ descriptor }: { descriptor: RunDescriptor }) => {
   if (kind === "script") {
     summary = (
       <>
-        Executing <span className="font-medium text-gray-700 dark:text-gray-200">{name}</span>
+        Executing <span className="font-medium text-ui-ink">{name}</span>
         {serverId && (
           <>
-            {" "}on <span className="font-mono text-[11px]">{serverId.slice(0, 8)}</span>
+            {" "}on <span className="font-mono text-xs">{serverId.slice(0, 8)}</span>
           </>
         )}
         {paramKeys.length > 0 && (
@@ -96,7 +96,7 @@ export const RunCard = ({ descriptor }: { descriptor: RunDescriptor }) => {
     const last = snap?.logs[snap.logs.length - 1];
     summary = (
       <span className="flex items-center gap-1.5">
-        <Loader2 className="h-3 w-3 shrink-0 animate-spin text-blue-500" />
+        <Loader2 className="h-3 w-3 shrink-0 animate-spin text-ui-accent" />
         <span className="truncate">{last ? last.replace(/^\[[A-Z]+\]\s*/, "") : "Starting execution…"}</span>
       </span>
     );
@@ -107,7 +107,7 @@ export const RunCard = ({ descriptor }: { descriptor: RunDescriptor }) => {
     );
   } else if (v === "failed") {
     summary = (
-      <span className="text-red-600 dark:text-red-400">
+      <span className="text-ui-bad">
         {snap?.error || "Run failed."}
       </span>
     );
@@ -116,32 +116,32 @@ export const RunCard = ({ descriptor }: { descriptor: RunDescriptor }) => {
   }
 
   return (
-    <div className="my-1 w-full max-w-xl overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm dark:border-gray-800 dark:bg-gray-900/60">
-      <div className={cn("border-l-4 px-3.5 py-3", ACCENT_BORDER[v])}>
+    <div className="my-1 w-full max-w-xl overflow-hidden rounded-lg border border-ui-line bg-ui-panel shadow-sm">
+      <div className={cn("border-l-[3px] px-3.5 py-3", ACCENT_BORDER[v])}>
         {/* Header */}
         <div className="flex items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-2">
-            <Icon className="h-4 w-4 shrink-0 text-gray-500 dark:text-gray-400" />
-            <span className="truncate text-sm font-semibold text-gray-900 dark:text-gray-100">
+            <Icon className="h-4 w-4 shrink-0 text-ui-ink-3" />
+            <span className="truncate text-sm font-semibold text-ui-ink">
               {name}
             </span>
-            <span className="font-mono text-[10px] text-gray-400 dark:text-gray-500">
+            <span className="font-mono text-[11px] text-ui-ink-3">
               #{runId.slice(0, 8)}
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-2">
             <StatusPill status={status} live={live} />
-            <span className="font-mono text-[11px] tabular-nums text-gray-400 dark:text-gray-500">
+            <span className="font-mono text-xs tabular-nums text-ui-ink-3">
               {formatElapsed(elapsed)}
             </span>
           </div>
         </div>
 
         {/* Live summary */}
-        <p className="mt-1.5 truncate text-xs text-gray-500 dark:text-gray-400">
+        <p className="mt-1.5 truncate text-xs text-ui-ink-2">
           {summary}
           {descriptor.idempotent && (
-            <span className="ml-1.5 rounded bg-gray-100 px-1 py-0.5 text-[10px] text-gray-500 dark:bg-gray-800 dark:text-gray-400">
+            <span className="ml-1.5 rounded-full border border-ui-line bg-ui-sunken px-1.5 py-0.5 text-[10px] text-ui-ink-3">
               already running
             </span>
           )}

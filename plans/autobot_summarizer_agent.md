@@ -1,8 +1,8 @@
 # Autobot summarizer agent + BYO model limits
 
-Status: **in progress** (started 2026-12-06) — step 1 (Django) built
-2026-12-06, uncommitted, migration 0010 not applied; step 2 (Autobot) built
-2026-12-07, uncommitted; steps 3–4 next. Part of the dynamic-context work
+Status: **in progress** (started 2026-12-06) — steps 1 (Django) and 2
+(Autobot) committed; migration 0010 not applied; step 3 (client) built
+2026-12-07, uncommitted; step 4 (docs) next. Part of the dynamic-context work
 ("Phase 3"). Goal: long chats stay cheap and lose nothing — without making the
 user wait, and without a small summarizer dropping ids.
 
@@ -172,6 +172,59 @@ to whatever DB it points at), then Autobot, then the client.
   `AUTOBOT_SUMMARIZER_MODEL`, `AUTOBOT_SUMMARY_LOCK_SECONDS`,
   `AUTOBOT_SUMMARY_COOLDOWN_SECONDS`; `AUTOBOT_KEEP_LAST_N` removed;
   `AUTOBOT_CONTEXT_TARGET_RATIO` now caps the budget for small windows.
+
+## 9c. As built (step 3, client, 2026-12-07)
+
+- `lib/api/autobot.ts` — types for the new fields; `getLatestSummary`;
+  `summarizeThread` + `getModelLimits` use a raw fetch (429 cooldown/quota
+  and 502 are normal outcomes here — `apiRequest` would route them to the
+  full-page error screens).
+- Customize → Personalization: **Summarizer Model** (Automatic | a personal
+  model). LLM Keys form: **Context Window** + **Max Output** (blank = detect /
+  provider default; Django bounds mirrored client-side), with the detected
+  window + its source as the hint (debounced `GET /model-limits/`); the list
+  row shows set limits.
+- Chat: latest summary loaded with the thread and re-read after each `done`
+  (+ once 20 s later, since a background summary can finish after the turn);
+  a divider "Earlier messages summarized ›" after the anchor's turn (at the
+  top when the anchor is in an unloaded older page) expands to the summary
+  text. **Summarize** icon button in the input box, right of the mode
+  selector (user's choice), plus the long-thread banner; shown from 2 turns,
+  disabled while streaming.
+- Dashboard: "Total tokens" hint adds summary tokens when there are any.
+- **Summary block + tokens freed** (user request): Autobot measures
+  `replaced_tokens` = previous summary + the folded messages as prepared
+  (what the chat resends for turns that old) and saves it on the Summary
+  (Django migration `0011_summary_replaced_tokens`); the manual response also
+  returns `freed_tokens`. The divider became a card: "Earlier messages
+  summarized · ~18.4k tokens freed · Summarized automatically/on request" with
+  View/Hide for the text; a manual summarize scrolls to it. `SUMMARY` log
+  line gains `replaced_est` / `freed_est`.
+- Fixed: manual Summarize 401 on save — a slow (reasoning) summarizer
+  outlived the click's Clerk token. The request now carries a client UUID
+  `refresh_id`; Autobot registers it in the stream registry (never replacing
+  a live handle) and the client refreshes it via `/token-refresh/` every 40 s
+  until the response. Background summaries still rely on the chat stream's
+  handle, so one that outlasts the stream by > ~2 min can still fail to save
+  (the next turn retries).
+- **Agent Dashboard redesign (2026-12-08):** Django `Message.mode` (user
+  rows) + `Message.result_tokens` (tool rows), migration `0012`; Autobot
+  sends both. `GET /api/autobot/dashboard/activity/` (`build_activity`, one
+  ordered pass): today's messages (time, snippet, intent, mode, duration,
+  tokens, model calls, tools, model) + per-tool calls/errors/avg time/result
+  tokens/call tokens and per-mode counts for today/7d/30d/all. Dashboard
+  buckets gain `last_30d`, `messages`, `avg_tokens_per_message`. Client:
+  range picker, 5 tiles (Messages, Tokens, Per message, Personal·free,
+  Summaries), Today's messages table, Tools table, Modes + Models bar lists.
+- **Theme:** `ui-*` tokens (index.css + tailwind.config.ts) and real dark
+  values for the shadcn tokens (previously light in dark mode); Agent
+  Dashboard + all Autobot chat components moved onto them.
+- User docs (autosage-docs): new `autobot/personal-models.md`,
+  `long-chats-and-summaries.md`, `tokens-and-efficiency.md`; chat-interface,
+  customizing, dashboard, limits updated.
+- Fixed: dashboard 500 — `_summary_stats` aliases shadowed `total_tokens`
+  (regression test resolves the aggregates on `Summary.objects.none()`).
+- Not changed: the 20 / 40 user-message long-thread limits.
 
 ## 10. Decisions taken (2026-12-06)
 

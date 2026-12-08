@@ -2,8 +2,8 @@
  * Autobot chat interface.
  *
  * Routes:
- *   • /ai/autobot      → welcome state; first message creates a thread.
- *   • /ai/autobot/:id  → load history, stream new turns.
+ *   • /agent/autobot      → welcome state; first message creates a thread.
+ *   • /agent/autobot/:id  → load history, stream new turns.
  *
  * Live assistant tokens render as plain text (markdown parse on every
  * delta would be expensive and visually jumpy). On `done` we replace
@@ -36,6 +36,7 @@ import ShareModal from "./ShareModal";
 import ThreadSettingsModal from "./ThreadSettingsModal";
 import ToolCallBadge, { type ToolCallStatus } from "./ToolCallBadge";
 import { AutobotIcon } from "../../AutobotIcon";
+import { DocsLink } from "../../DocsLink";
 import { Vault } from "../../vault/Vault";
 import { NavItems } from "../../LeftNav";
 import { SidebarTrigger } from "../../ui/sidebar";
@@ -51,6 +52,7 @@ import {
   Brain,
   ChevronRight,
   DatabaseZap,
+  ListCollapse,
   Loader2,
   Menu,
   Settings2,
@@ -61,12 +63,16 @@ import {
 
 import {
   createThread,
+  getLatestSummary,
   getSettings,
   getThread,
   listLLMConfigs,
   listMessages,
   patchThread,
+  summarizeThread,
+  summaryFreedTokens,
   type AutobotMessage,
+  type AutobotSummary,
   type AutobotThread,
   type LLMConfig,
 } from "@/lib/api/autobot";
@@ -115,6 +121,19 @@ const MESSAGE_PAGE_SIZE = 50;
 // whole transcript each turn). Soft = nudge; hard = block, must start fresh.
 const SOFT_USER_MSG_LIMIT = 20;
 const HARD_USER_MSG_LIMIT = 40;
+// Stream errors a personal model solves (autobot routers/chat.py codes).
+const NEEDS_PERSONAL_MODEL = new Set([
+  "admin_quota_exhausted",
+  "execution_requires_byo",
+]);
+
+// Header icon buttons (desktop). Theme tokens: see index.css "Autosage UI".
+const HEADER_BUTTON =
+  "inline-flex h-8 w-8 items-center justify-center rounded-full bg-transparent p-0 text-ui-ink-2 shadow-none transition-colors hover:bg-ui-hover hover:text-ui-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40";
+
+// A background summary starts alongside a turn and can finish after it, so
+// the divider is re-checked once more a little after `done`.
+const SUMMARY_RECHECK_MS = 20_000;
 
 interface PendingToolCall {
   id: string;
@@ -200,6 +219,8 @@ const buildStepMessages = (
 // single "Thought for Xs ›"; the live + most-recent turn stay expanded.
 interface Turn {
   key: string;
+  /** Ids of this turn's user + assistant rows (places the summary divider). */
+  ids: string[];
   user: AutobotMessage | null;
   toolCalls: PendingToolCall[];
   response: AutobotMessage | null;
@@ -218,6 +239,7 @@ const buildTurns = (
     startMs = user?.created_at ? Date.parse(user.created_at) : null;
     cur = {
       key: user?.id ?? `turn-${turns.length}`,
+      ids: user ? [user.id] : [],
       user,
       toolCalls: [],
       response: null,
@@ -232,6 +254,7 @@ const buildTurns = (
     }
     // assistant
     if (!cur) open(null);
+    cur!.ids.push(m.id);
     if (m.tool_calls?.length) {
       for (const tc of m.tool_calls) {
         cur!.toolCalls.push({
@@ -264,14 +287,14 @@ const ArchivedBanner = ({
   onUnarchive: () => void;
   busy: boolean;
 }) => (
-  <div className="flex items-center justify-between gap-3 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200">
+  <div className="flex items-center justify-between gap-3 rounded-lg border border-ui-warn/30 bg-ui-warn/10 px-3 py-2 text-sm text-ui-ink">
     <span>This chat is archived. Unarchive to send new messages.</span>
     <Button
       size="sm"
       variant="outline"
       disabled={busy}
       onClick={onUnarchive}
-      className="bg-transparent border-amber-400 text-amber-800 hover:bg-amber-100 dark:border-amber-700 dark:text-amber-200 dark:hover:bg-amber-900/40"
+      className="border-ui-line-strong bg-ui-panel text-ui-ink hover:bg-ui-hover"
     >
       {busy ? "Unarchiving…" : "Unarchive"}
     </Button>
@@ -309,6 +332,20 @@ const Interface = () => {
     useState<PendingAssistant | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
+  // Autobot's error code (e.g. admin_quota_exhausted) — picks the docs link
+  // shown under the error. Only meaningful while `streamError` is set.
+  const [streamErrorCode, setStreamErrorCode] = useState<string | null>(null);
+
+  // ── Conversation summary ───────────────────────────────────────────
+  // The newest Summary row: Autobot works from it instead of the messages up
+  // to its `up_to_message`. Drives the divider and the Summarize button.
+  const [latestSummary, setLatestSummary] = useState<AutobotSummary | null>(
+    null,
+  );
+  const [summarizing, setSummarizing] = useState(false);
+  // Async summary results must not land on a thread the user has left.
+  const threadIdRef = useRef(threadId);
+  threadIdRef.current = threadId;
 
   // ── BYO LLM state ──────────────────────────────────────────────────
   // `configs` is the full user-owned LLMConfig list. `userDefaultId` is
@@ -401,30 +438,37 @@ const Interface = () => {
       setPendingUser(null);
       setPendingAssistant(null);
       setStreamError(null);
+      setStreamErrorCode(null);
       setSelectedConfigId(null);
       setUserMsgCount(0);
       setHasMoreOlder(false);
+      setLatestSummary(null);
       nextOlderPageRef.current = 2;
       return;
     }
 
     let cancelled = false;
     setLongThreadDismissed(false);
+    setLatestSummary(null);
     nearBottomRef.current = true;
     (async () => {
       setHistoryLoading(true);
       setStreamError(null);
+      setStreamErrorCode(null);
       try {
         const token = await getToken();
         if (!token) throw new Error("Not signed in.");
         // Latest-first page 1; render oldest→newest (reverse) so new turns
         // append at the bottom and older history loads on scroll-up.
-        const [threadData, historyPage] = await Promise.all([
+        const [threadData, historyPage, summary] = await Promise.all([
           getThread(token, threadId),
           listMessages(token, threadId, 1, MESSAGE_PAGE_SIZE, "-created_at"),
+          // Divider only — a failure must not block opening the chat.
+          getLatestSummary(token, threadId).catch(() => null),
         ]);
         if (cancelled) return;
         setThread(threadData);
+        setLatestSummary(summary);
         setSelectedConfigId(threadData.llm_config);
         setMessages([...historyPage.messages].reverse());
         setUserMsgCount(threadData.user_message_count ?? 0);
@@ -537,6 +581,22 @@ const Interface = () => {
     obs.observe(sentinel);
     return () => obs.disconnect();
   }, [loadOlder, hasMoreOlder]);
+
+  // Re-read the newest summary (the divider). Errors are ignored — it's
+  // display only and the next thread open reloads it.
+  const refreshSummary = useCallback(
+    async (forThread: string) => {
+      try {
+        const token = await getToken();
+        if (!token) return;
+        const summary = await getLatestSummary(token, forThread);
+        if (threadIdRef.current === forThread) setLatestSummary(summary);
+      } catch {
+        /* display only */
+      }
+    },
+    [getToken],
+  );
 
   // Opens an SSE stream and reduces every event into local state.
   // Caller is responsible for the surrounding `isStreaming` flag.
@@ -706,6 +766,13 @@ const Interface = () => {
               ]);
               setPendingAssistant(null);
               setPendingUser(null);
+              // A long chat may have been summarized in the background
+              // during this turn (or shortly after) — move the divider.
+              void refreshSummary(targetThreadId);
+              setTimeout(
+                () => void refreshSummary(targetThreadId),
+                SUMMARY_RECHECK_MS,
+              );
               break;
             }
             case "error": {
@@ -715,6 +782,7 @@ const Interface = () => {
               // user can retry without re-typing.
               setPendingAssistant(null);
               setStreamError(event.message);
+              setStreamErrorCode(event.code);
               toast.error(event.message);
               break;
             }
@@ -727,7 +795,7 @@ const Interface = () => {
         stopTokenRefresh();
       }
     },
-    [getToken],
+    [getToken, refreshSummary],
   );
 
   const handleSend = useCallback(
@@ -749,6 +817,8 @@ const Interface = () => {
       }
 
       setStreamError(null);
+
+      setStreamErrorCode(null);
 
       const clientId = newClientId();
       setPendingUser({
@@ -776,7 +846,7 @@ const Interface = () => {
           activeThreadId = created.id;
           setThread(created);
           // replace: true so back-button doesn't return to the blank state.
-          navigate(`/ai/autobot/${activeThreadId}`, { replace: true });
+          navigate(`/agent/autobot/${activeThreadId}`, { replace: true });
           window.dispatchEvent(new CustomEvent(THREADS_CHANGED_EVENT));
         }
 
@@ -824,6 +894,69 @@ const Interface = () => {
       setUnarchiving(false);
     }
   }, [thread, unarchiving, getToken]);
+
+  // "Summarize" — fold every turn but the latest into the summary now.
+  // Outcomes the server reports as errors (cooldown, free quota, model
+  // trouble) arrive as messages to toast; the chat itself is untouched.
+  const handleSummarize = useCallback(async () => {
+    if (!threadId || summarizing || isStreaming) return;
+    const forThread = threadId;
+    setSummarizing(true);
+    // A reasoning summarizer can take minutes — longer than a Clerk token
+    // lives — so keep the server's copy fresh until the reply arrives (same
+    // /token-refresh/ path as the chat stream, keyed by our own id).
+    const refreshId = newClientId();
+    const refreshTimer = setInterval(() => {
+      void (async () => {
+        try {
+          const fresh = await getToken({ skipCache: true });
+          if (fresh) await refreshStreamToken(fresh, forThread, refreshId);
+        } catch (e) {
+          console.warn("Summary token refresh failed:", e);
+        }
+      })();
+    }, STREAM_TOKEN_REFRESH_MS);
+    try {
+      const token = await getToken();
+      if (!token) throw new Error("Not signed in.");
+      const result = await summarizeThread(token, forThread, refreshId);
+      if (threadIdRef.current !== forThread) return;
+      if (result.summarized) {
+        const saved = result.summary;
+        // An older Django drops replaced_tokens; rebuild it from the
+        // response's freed_tokens so the block can still show the saving.
+        setLatestSummary(
+          saved.replaced_tokens == null && result.freed_tokens != null
+            ? {
+                ...saved,
+                replaced_tokens:
+                  result.freed_tokens + (saved.summary_tokens ?? 0),
+              }
+            : saved,
+        );
+        // Bring the new block into view — it sits above the latest turn,
+        // which can push it off-screen.
+        setTimeout(() => {
+          document
+            .getElementById(SUMMARY_BLOCK_ID)
+            ?.scrollIntoView({ behavior: "smooth", block: "center" });
+        }, 80);
+        // folded_messages counts tool rows too, so it isn't shown.
+        toast.success(
+          "Earlier messages summarized. Your latest message and reply stay as they are.",
+        );
+      } else {
+        toast("Nothing new to summarize yet.");
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Couldn't summarize right now.";
+      toast.error(msg);
+    } finally {
+      clearInterval(refreshTimer);
+      setSummarizing(false);
+    }
+  }, [threadId, summarizing, isStreaming, getToken]);
 
   // Adapter for ChatInput's (e, value, extras) signature.
   const onChatInputSubmit = useCallback(
@@ -878,7 +1011,7 @@ const Interface = () => {
         // bubble; theme-aware borders + a subtle header row.
         table(props: React.ComponentPropsWithoutRef<"table">) {
           return (
-            <div className="my-2 w-full overflow-x-auto rounded-lg border border-gray-200 dark:border-gray-700">
+            <div className="my-2 w-full overflow-x-auto rounded-lg border border-ui-line">
               <table className="w-full border-collapse text-sm" {...props} />
             </div>
           );
@@ -886,7 +1019,7 @@ const Interface = () => {
         thead(props: React.ComponentPropsWithoutRef<"thead">) {
           return (
             <thead
-              className="bg-gray-50 dark:bg-gray-800/60"
+              className="bg-ui-sunken"
               {...props}
             />
           );
@@ -894,7 +1027,7 @@ const Interface = () => {
         th(props: React.ComponentPropsWithoutRef<"th">) {
           return (
             <th
-              className="border-b border-gray-200 px-3 py-2 text-left text-xs font-semibold text-gray-700 dark:border-gray-700 dark:text-gray-200"
+              className="border-b border-ui-line px-3 py-2 text-left text-[13px] font-semibold text-ui-ink"
               {...props}
             />
           );
@@ -902,7 +1035,7 @@ const Interface = () => {
         td(props: React.ComponentPropsWithoutRef<"td">) {
           return (
             <td
-              className="border-b border-gray-100 px-3 py-2 align-top text-xs text-gray-700 dark:border-gray-800 dark:text-gray-300"
+              className="border-b border-ui-line px-3 py-2.5 align-top text-[13px] leading-relaxed text-ui-ink-2"
               {...props}
             />
           );
@@ -913,8 +1046,11 @@ const Interface = () => {
           const language = match ? match[1] : "";
           const isInline = !match;
           return isInline ? (
+            // `prose` adds literal backticks around inline code and makes it
+            // bold — both removed; 0.92em keeps it legible inside small text
+            // (table cells) without outgrowing the line.
             <code
-              className="px-1.5 py-0.5 text-purple-700 dark:text-purple-300/80 bg-gray-300/50 dark:bg-gray-500/30 rounded text-sm font-mono border border-gray-400/50 dark:border-gray-500/40"
+              className="mx-px rounded-md border border-ui-line bg-ui-sunken px-[0.4em] py-[0.1em] font-mono text-[0.92em] font-normal leading-normal text-ui-accent-ink [overflow-wrap:anywhere] before:content-none after:content-none"
               {...rest}
             >
               {children}
@@ -932,7 +1068,7 @@ const Interface = () => {
         strong(props: React.ComponentPropsWithoutRef<"strong">) {
           return (
             <strong
-              className="font-bold text-gray-900 dark:text-gray-100"
+              className="font-semibold text-ui-ink"
               {...props}
             >
               {props.children}
@@ -981,6 +1117,28 @@ const Interface = () => {
     [visibleMessages, toolResults],
   );
 
+  // Where the summary divider goes: after the turn holding the summary's
+  // anchor message (walking back from a role=tool anchor to its turn). "top"
+  // when the anchor is in an older page that isn't loaded yet — then every
+  // loaded turn comes after it.
+  const summaryDividerAfter = useMemo((): number | "top" | null => {
+    const anchor = latestSummary?.up_to_message;
+    if (!anchor) return null;
+    const pos = messages.findIndex((m) => m.id === anchor);
+    if (pos < 0) return hasMoreOlder ? "top" : null;
+    for (let p = pos; p >= 0; p--) {
+      const id = messages[p].id;
+      const idx = turns.findIndex((t) => t.ids.includes(id));
+      if (idx >= 0) return idx;
+    }
+    return null;
+  }, [latestSummary, messages, turns, hasMoreOlder]);
+
+  // Server decides (it needs a turn older than the latest); this just hides
+  // the button where it could only answer "nothing new".
+  const canSummarize =
+    !!thread && !thread.is_archived && turns.length >= 2;
+
   // Long-thread guardrails (user-message count).
   const overSoft = !!threadId && userMsgCount > SOFT_USER_MSG_LIMIT;
   const overHard = !!threadId && userMsgCount >= HARD_USER_MSG_LIMIT;
@@ -1016,16 +1174,16 @@ const Interface = () => {
          * compresses it on lg+; on mobile the drawer overlays instead). */}
         <div className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden">
           {/* Mobile Header */}
-          <div className="flex lg:hidden items-center justify-between w-full px-4 py-3 border-b border-gray-200 dark:border-gray-800 shrink-0 bg-white dark:bg-gray-900 z-50">
+          <div className="flex lg:hidden items-center justify-between w-full px-4 py-3 border-b border-ui-line shrink-0 bg-ui-panel z-50">
             <Sheet>
               <SheetTrigger asChild>
                 <button className="p-2 -ml-2 rounded-md">
-                  <Menu className="w-5 h-5 dark:text-gray-100" />
+                  <Menu className="h-5 w-5 text-ui-ink" />
                 </button>
               </SheetTrigger>
               <SheetContent
                 side="left"
-                className="w-[80%] max-w-[300px] p-0 dark:bg-gray-900"
+                className="w-[80%] max-w-[300px] border-ui-line bg-ui-panel p-0"
               >
                 <div className="h-full flex flex-col p-4">
                   <div className="flex items-center gap-2 mb-6 px-2">
@@ -1034,7 +1192,7 @@ const Interface = () => {
                       alt="AutoSage Icon"
                       className="w-8 h-8 object-contain rounded-full shadow-sm"
                     />
-                    <span className="font-bold text-lg dark:text-gray-100 tracking-tight">
+                    <span className="font-bold text-lg text-ui-ink tracking-tight">
                       AutoSage
                     </span>
                   </div>
@@ -1049,17 +1207,17 @@ const Interface = () => {
                 alt="AutoSage Icon"
                 className="w-6 h-6 object-contain rounded-full shadow-sm"
               />
-              <span className="font-semibold dark:text-gray-100 tracking-tight">
+              <span className="font-semibold text-ui-ink tracking-tight">
                 AutoSage
               </span>
             </div>
 
             <SidebarTrigger className="lg:hidden" />
           </div>
-          <div className="hidden lg:flex items-center justify-between absolute top-0 left-0 right-0 px-6 py-3 z-30 backdrop-blur-md bg-transparent border-b border-gray-200/30 dark:border-gray-800/30 shadow-sm">
+          <div className="hidden lg:flex items-center justify-between absolute top-0 left-0 right-0 px-6 py-2.5 z-30 backdrop-blur-md bg-ui-canvas/80 border-b border-ui-line">
             <div className="flex items-center gap-2">
               <AutobotIcon size={24} />
-              <span className="font-semibold text-gray-900 dark:text-gray-100 tracking-tight text-lg">
+              <span className="font-semibold text-ui-ink tracking-tight text-base">
                 Autobot
               </span>
             </div>
@@ -1069,9 +1227,9 @@ const Interface = () => {
                 <TooltipTrigger asChild>
                   <Button
                     onClick={() => navigate("/agent/dashboard")}
-                    className="flex items-center gap-2 cursor-pointer bg-transparent hover:bg-gray-100/70 dark:hover:bg-gray-800/70 py-2 px-3 rounded-full transition-colors"
+                    className={HEADER_BUTTON}
                   >
-                    <BarChart3 className="w-4 h-4 text-gray-800 dark:text-gray-200" />
+                    <BarChart3 className="h-4 w-4" />
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent>
@@ -1083,9 +1241,9 @@ const Interface = () => {
                 <TooltipTrigger asChild>
                   <Button
                     onClick={() => setVaultModalOpen(true)}
-                    className="flex items-center gap-2 cursor-pointer bg-transparent hover:bg-gray-100/70 dark:hover:bg-gray-800/70 py-2 px-3 rounded-full transition-colors"
+                    className={HEADER_BUTTON}
                   >
-                    <DatabaseZap className="w-4 h-4 text-gray-800 dark:text-gray-200" />
+                    <DatabaseZap className="h-4 w-4" />
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent>
@@ -1097,9 +1255,9 @@ const Interface = () => {
                 <TooltipTrigger asChild>
                   <Button
                     onClick={() => setCustomizeModalOpen(true)}
-                    className="flex items-center gap-2 cursor-pointer bg-transparent hover:bg-gray-100/70 dark:hover:bg-gray-800/70 py-2 px-3 rounded-full transition-colors"
+                    className={HEADER_BUTTON}
                   >
-                    <Settings2 className="w-4 h-4 text-gray-800 dark:text-gray-200" />
+                    <Settings2 className="h-4 w-4" />
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent>
@@ -1112,9 +1270,9 @@ const Interface = () => {
                   <TooltipTrigger asChild>
                     <Button
                       onClick={() => setThreadSettingsOpen(true)}
-                      className="flex items-center gap-2 cursor-pointer bg-transparent hover:bg-gray-100/70 dark:hover:bg-gray-800/70 py-2 px-3 rounded-full transition-colors"
+                      className={HEADER_BUTTON}
                     >
-                      <SlidersHorizontal className="w-4 h-4 text-gray-800 dark:text-gray-200" />
+                      <SlidersHorizontal className="h-4 w-4" />
                     </Button>
                   </TooltipTrigger>
                   <TooltipContent>
@@ -1127,9 +1285,9 @@ const Interface = () => {
                 <TooltipTrigger asChild>
                   <Button
                     onClick={() => setShareModalOpen(true)}
-                    className="flex items-center gap-2 cursor-pointer bg-transparent hover:bg-gray-100/70 dark:hover:bg-gray-800/70 py-2 px-3 rounded-full transition-colors"
+                    className={HEADER_BUTTON}
                   >
-                    <ShareIcon className="w-4 h-4 text-gray-800 dark:text-gray-200" />
+                    <ShareIcon className="h-4 w-4" />
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent>
@@ -1163,14 +1321,21 @@ const Interface = () => {
           {!hasAnyContent ? (
             <div className="flex-1 flex flex-col items-center justify-center p-4 lg:pt-16">
               <div className="text-center mb-8 max-w-lg mx-auto">
-                <p className="text-2xl font-medium text-gray-600 dark:text-gray-400">
+                <p className="text-2xl font-medium tracking-tight text-ui-ink">
                   {welcomeText}
                 </p>
                 {thread?.title && (
-                  <p className="mt-2 text-sm text-gray-500 dark:text-gray-500">
+                  <p className="mt-2 text-sm text-ui-ink-3">
                     {thread.title}
                   </p>
                 )}
+                <p className="mt-3 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs text-ui-ink-3">
+                  <DocsLink to="autobot">Autobot guide</DocsLink>
+                  <span aria-hidden>·</span>
+                  <DocsLink to="messageBox">Using / and @</DocsLink>
+                  <span aria-hidden>·</span>
+                  <DocsLink to="tokenHabits">Tips for fewer tokens</DocsLink>
+                </p>
               </div>
               <div className="w-full max-w-2xl flex flex-col gap-2">
                 <div className="flex justify-end px-2">
@@ -1209,7 +1374,7 @@ const Interface = () => {
               >
                 <div className="w-full max-w-3xl xl:max-w-[70%] mx-auto flex flex-col gap-6 px-4 py-6 pb-4 lg:pt-20">
                   {historyLoading && visibleMessages.length === 0 && (
-                    <p className="text-center text-sm text-gray-500 dark:text-gray-400">
+                    <p className="text-center text-sm text-ui-ink-3">
                       Loading conversation…
                     </p>
                   )}
@@ -1218,19 +1383,33 @@ const Interface = () => {
                   {hasMoreOlder && (
                     <div ref={topSentinelRef} className="flex justify-center py-1">
                       {loadingOlder && (
-                        <Loader2 className="h-4 w-4 animate-spin text-gray-400" />
+                        <Loader2 className="h-4 w-4 animate-spin text-ui-ink-3" />
                       )}
                     </div>
                   )}
 
-                  {turns.map((turn, i) => (
-                    <TurnRow
-                      key={turn.key}
-                      turn={turn}
-                      expanded={idle && i === turns.length - 1}
-                      userInitial={userInitial}
+                  {latestSummary && summaryDividerAfter === "top" && (
+                    <SummaryDivider
+                      summary={latestSummary}
                       renderMarkdown={renderMarkdown}
                     />
+                  )}
+
+                  {turns.map((turn, i) => (
+                    <Fragment key={turn.key}>
+                      <TurnRow
+                        turn={turn}
+                        expanded={idle && i === turns.length - 1}
+                        userInitial={userInitial}
+                        renderMarkdown={renderMarkdown}
+                      />
+                      {latestSummary && summaryDividerAfter === i && (
+                        <SummaryDivider
+                          summary={latestSummary}
+                          renderMarkdown={renderMarkdown}
+                        />
+                      )}
+                    </Fragment>
                   ))}
 
                   {/* Optimistic user bubble (until `done` clears it). */}
@@ -1252,12 +1431,12 @@ const Interface = () => {
                       // on every token is wasteful and visually jumpy.
                       body={
                         pendingAssistant.content ? (
-                          <p className="whitespace-pre-wrap leading-relaxed text-sm text-gray-900 dark:text-gray-200">
+                          <p className="whitespace-pre-wrap leading-relaxed text-sm text-ui-ink">
                             {pendingAssistant.content}
-                            <span className="ml-0.5 inline-block h-4 w-1 animate-pulse bg-gray-700 dark:bg-gray-300 align-middle" />
+                            <span className="ml-0.5 inline-block h-4 w-1 animate-pulse rounded-sm bg-ui-accent align-middle" />
                           </p>
                         ) : (
-                          <p className="text-sm text-gray-500 dark:text-gray-400 italic">
+                          <p className="text-sm text-ui-ink-3 italic">
                             Thinking…
                           </p>
                         )
@@ -1266,8 +1445,18 @@ const Interface = () => {
                   )}
 
                   {streamError && !isStreaming && (
-                    <div className="rounded-md border border-red-300 bg-red-50 p-3 text-sm text-red-700 dark:border-red-800/60 dark:bg-red-950/40 dark:text-red-300">
+                    <div className="rounded-lg border border-ui-bad/30 bg-ui-bad/10 p-3 text-sm text-ui-bad">
                       {streamError}
+                      <div className="mt-1.5 text-xs">
+                        {streamErrorCode &&
+                        NEEDS_PERSONAL_MODEL.has(streamErrorCode) ? (
+                          <DocsLink to="personalModels">
+                            How to add a personal model
+                          </DocsLink>
+                        ) : (
+                          <DocsLink to="troubleshooting">Troubleshooting</DocsLink>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -1285,7 +1474,7 @@ const Interface = () => {
                             onClick={() => setThreadSettingsOpen(true)}
                             disabled={isStreaming}
                             aria-label="Thread settings"
-                            className="lg:hidden inline-flex items-center justify-center rounded-full border border-gray-300 dark:border-gray-700 bg-white/60 dark:bg-gray-800/40 px-2 py-1 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700/60 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                            className="lg:hidden inline-flex items-center justify-center rounded-full border border-ui-line bg-ui-panel px-2 py-1 text-ui-ink-2 hover:bg-ui-hover hover:text-ui-ink transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             <SlidersHorizontal className="h-3 w-3" />
                           </button>
@@ -1310,13 +1499,17 @@ const Interface = () => {
                     />
                   )}
                   {overHard ? (
-                    <ThreadLimitBanner onNewThread={() => navigate("/ai/autobot")} />
+                    <ThreadLimitBanner onNewThread={() => navigate("/agent/autobot")} />
                   ) : (
                     overSoft &&
                     !longThreadDismissed && (
                       <LongThreadBanner
-                        onNewThread={() => navigate("/ai/autobot")}
+                        onNewThread={() => navigate("/agent/autobot")}
                         onDismiss={() => setLongThreadDismissed(true)}
+                        onSummarize={
+                          canSummarize ? () => void handleSummarize() : undefined
+                        }
+                        summarizing={summarizing || isStreaming}
                       />
                     )
                   )}
@@ -1328,6 +1521,10 @@ const Interface = () => {
                     onModeChange={setMode}
                     executionEnabled={canExecute}
                     seed={seed}
+                    onSummarize={
+                      canSummarize ? () => void handleSummarize() : undefined
+                    }
+                    summarizing={summarizing}
                   />
                 </div>
               </div>
@@ -1354,7 +1551,7 @@ const RunDrawer = () => {
         className="fixed inset-0 z-40 bg-black/40 lg:hidden"
         aria-hidden
       />
-      <aside className="animate-slide-in-right fixed inset-y-0 right-0 z-50 flex w-full flex-col border-l border-gray-200 bg-white shadow-xl dark:border-gray-800 dark:bg-gray-950 sm:w-[420px] lg:static lg:z-auto lg:w-[440px] lg:shadow-none xl:w-[500px] 2xl:w-[560px]">
+      <aside className="animate-slide-in-right fixed inset-y-0 right-0 z-50 flex w-full flex-col border-l border-ui-line bg-ui-raised shadow-xl sm:w-[420px] lg:static lg:z-auto lg:w-[440px] lg:shadow-none xl:w-[500px] 2xl:w-[560px]">
         <RunPanel activeRun={activeRun} />
       </aside>
     </>
@@ -1410,11 +1607,11 @@ const ThoughtBlock = ({
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className="inline-flex items-center gap-1.5 rounded-full border border-gray-200 bg-gray-50 px-2.5 py-1 text-xs font-medium text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-700 dark:border-gray-700 dark:bg-gray-800/50 dark:text-gray-400 dark:hover:bg-gray-700/60 dark:hover:text-gray-200"
+        className="inline-flex items-center gap-1.5 rounded-full border border-ui-line bg-ui-panel px-2.5 py-1 text-xs font-medium text-ui-ink-3 transition-colors hover:bg-ui-hover hover:text-ui-ink"
       >
         <Brain className="h-3.5 w-3.5" />
         {label}
-        <span className="text-gray-400 dark:text-gray-500">
+        <span className="text-ui-ink-3/80">
           · {toolCalls.length} step{toolCalls.length === 1 ? "" : "s"}
         </span>
         <ChevronRight
@@ -1422,10 +1619,93 @@ const ThoughtBlock = ({
         />
       </button>
       {open && (
-        <div className="mt-2 flex flex-col items-start gap-2 border-l-2 border-gray-200 pl-3 dark:border-gray-700">
+        <div className="mt-2 flex flex-col items-start gap-2 border-l-2 border-ui-line pl-3">
           {toolCalls.map((tc) => (
             <ToolCallItem key={tc.id} tc={tc} />
           ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const SUMMARY_BLOCK_ID = "autobot-summary-block";
+
+const SUMMARY_TRIGGER_LABEL: Record<string, string> = {
+  manual: "Summarized on request",
+  auto: "Summarized automatically",
+  inline: "Summarized automatically",
+};
+
+// 18412 → "18.4k", 950 → "950".
+const compactTokens = (n: number): string =>
+  n >= 1000
+    ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1).replace(/\.0$/, "")}k`
+    : String(n);
+
+// Marks where Autobot's memory switches from the summary to full messages.
+// Everything above it is still shown here, but Autobot reads it as the
+// summary; expanding shows exactly what Autobot keeps.
+const SummaryDivider = ({
+  summary,
+  renderMarkdown,
+}: {
+  summary: AutobotSummary;
+  renderMarkdown: (content: string) => React.ReactNode;
+}) => {
+  const [open, setOpen] = useState(false);
+  const freed = summaryFreedTokens(summary);
+  const how =
+    (summary.trigger && SUMMARY_TRIGGER_LABEL[summary.trigger]) || "Summarized";
+  return (
+    <div
+      id={SUMMARY_BLOCK_ID}
+      role="note"
+      aria-label="Earlier messages summarized"
+      className="w-full rounded-xl border border-ui-accent/25 bg-ui-accent-soft/60"
+    >
+      <div className="flex items-start gap-3 px-4 py-3">
+        <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-ui-accent/15 text-ui-accent">
+          <ListCollapse className="h-4 w-4" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <p className="text-sm font-semibold text-ui-ink">
+            Earlier messages summarized
+          </p>
+          <p className="mt-0.5 text-xs text-ui-ink-2">
+            {freed != null && freed > 0 && (
+              <>
+                <span
+                  className="font-medium text-ui-accent-ink"
+                  title={`About ${freed.toLocaleString()} fewer prompt tokens on every message from here on`}
+                >
+                  ~{compactTokens(freed)} tokens freed
+                </span>
+                {" · "}
+              </>
+            )}
+            {how}. Autobot reads the messages above as this summary and the
+            ones below in full.{" "}
+            <DocsLink to="summaryBlock" />
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setOpen((o) => !o)}
+          aria-expanded={open}
+          className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-1 text-xs font-medium text-ui-accent-ink transition-colors hover:bg-ui-accent/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
+        >
+          {open ? "Hide" : "View"}
+          <ChevronRight
+            className={`h-3.5 w-3.5 transition-transform ${open ? "rotate-90" : ""}`}
+          />
+        </button>
+      </div>
+      {open && (
+        <div className="border-t border-ui-accent/20 px-4 py-3">
+          <div className="prose prose-sm max-w-none break-words text-ui-ink-2 dark:prose-invert prose-headings:text-ui-ink prose-strong:text-ui-ink">
+            {renderMarkdown(summary.summary_text)}
+          </div>
         </div>
       )}
     </div>
@@ -1439,7 +1719,7 @@ const AssistantResponse = ({
   message: AutobotMessage;
   renderMarkdown: (content: string) => React.ReactNode;
 }) => (
-  <div className="w-full text-gray-900 dark:text-gray-200 rounded-lg prose prose-sm prose-invert prose-pre:bg-transparent prose-pre:p-0 prose-pre:m-0 prose-pre:border-0 max-w-none">
+  <div className="w-full rounded-lg prose prose-sm dark:prose-invert max-w-none text-ui-ink leading-relaxed prose-headings:text-ui-ink prose-headings:font-semibold prose-strong:text-ui-ink prose-a:text-ui-accent prose-a:underline-offset-2 prose-hr:border-ui-line prose-blockquote:border-ui-line-strong prose-blockquote:text-ui-ink-2 prose-pre:bg-transparent prose-pre:p-0 prose-pre:m-0 prose-pre:border-0">
     {renderMarkdown(message.content)}
   </div>
 );
@@ -1482,20 +1762,39 @@ const TurnRow = ({ turn, expanded, userInitial, renderMarkdown }: TurnRowProps) 
 const LongThreadBanner = ({
   onNewThread,
   onDismiss,
+  onSummarize,
+  summarizing = false,
 }: {
   onNewThread: () => void;
   onDismiss: () => void;
+  /** Omitted when there's nothing to summarize. */
+  onSummarize?: () => void;
+  summarizing?: boolean;
 }) => (
-  <div className="flex items-center justify-between gap-3 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200">
+  <div className="flex items-center justify-between gap-3 rounded-lg border border-ui-warn/30 bg-ui-warn/10 px-3 py-2 text-sm text-ui-ink">
     <span className="min-w-0">
-      This conversation is getting long — consider a new thread to save tokens.
+      {onSummarize
+        ? "This conversation is getting long — summarize earlier messages or start a new thread to save tokens."
+        : "This conversation is getting long — consider a new thread to save tokens."}{" "}
+      <DocsLink to="summaries" className="text-xs" />
     </span>
     <div className="flex shrink-0 items-center gap-2">
+      {onSummarize && (
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={onSummarize}
+          disabled={summarizing}
+          className="border-ui-line-strong bg-ui-panel text-ui-ink hover:bg-ui-hover"
+        >
+          Summarize
+        </Button>
+      )}
       <Button
         size="sm"
         variant="outline"
         onClick={onNewThread}
-        className="bg-transparent border-amber-400 text-amber-800 hover:bg-amber-100 dark:border-amber-700 dark:text-amber-200 dark:hover:bg-amber-900/40"
+        className="border-ui-line-strong bg-ui-panel text-ui-ink hover:bg-ui-hover"
       >
         New thread
       </Button>
@@ -1503,7 +1802,7 @@ const LongThreadBanner = ({
         type="button"
         onClick={onDismiss}
         aria-label="Dismiss"
-        className="rounded p-1 text-amber-700 hover:bg-amber-100 dark:text-amber-300 dark:hover:bg-amber-900/40"
+        className="rounded p-1 text-ui-ink-3 hover:bg-ui-hover hover:text-ui-ink"
       >
         <X className="h-4 w-4" />
       </button>
@@ -1512,7 +1811,7 @@ const LongThreadBanner = ({
 );
 
 const ThreadLimitBanner = ({ onNewThread }: { onNewThread: () => void }) => (
-  <div className="flex items-center justify-between gap-3 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-800/60 dark:bg-red-950/40 dark:text-red-300">
+  <div className="flex items-center justify-between gap-3 rounded-lg border border-ui-bad/30 bg-ui-bad/10 px-3 py-2 text-sm text-ui-ink">
     <span className="min-w-0">
       This conversation has reached its length limit. Start a new thread to
       continue.
@@ -1520,7 +1819,7 @@ const ThreadLimitBanner = ({ onNewThread }: { onNewThread: () => void }) => (
     <Button
       size="sm"
       onClick={onNewThread}
-      className="shrink-0 bg-purple-600 text-white hover:bg-purple-700"
+      className="shrink-0 bg-ui-accent text-ui-on-accent hover:bg-ui-accent/90"
     >
       New thread
     </Button>
@@ -1551,7 +1850,7 @@ const UserBubble = ({
      * top-right (rounded-tr-sm) so the bubble visually "points" at
      * the avatar that sits to its right. */}
     <div className="w-full flex items-start gap-3 justify-end">
-      <div className="bg-purple-100 dark:bg-purple-900/30 text-gray-900 dark:text-gray-100 px-5 py-3.5 rounded-2xl rounded-tr-sm max-w-[85%] text-sm leading-relaxed shadow-sm font-medium whitespace-pre-wrap break-words">
+      <div className="bg-ui-accent-soft text-ui-ink px-4 py-3 rounded-2xl rounded-tr-md max-w-[85%] text-sm leading-relaxed whitespace-pre-wrap break-words">
         {picked && (
           <span className="mb-1.5 block">
             <IntentChip intent={picked} />
@@ -1565,7 +1864,7 @@ const UserBubble = ({
           ),
         )}
       </div>
-      <div className="p-2 w-10 h-10 bg-purple-300/50 dark:bg-purple-500/30 text-gray-950 dark:text-gray-50 rounded-full flex items-center justify-center font-semibold shrink-0">
+      <div className="w-8 h-8 bg-ui-accent/15 text-ui-accent-ink text-sm rounded-full flex items-center justify-center font-semibold shrink-0">
         {userInitial}
       </div>
     </div>
@@ -1587,8 +1886,8 @@ const ThinkingTimer = ({ startMs }: { startMs: number }) => {
   }, []);
   const seconds = Math.max(0, Math.floor((now - startMs) / 1000));
   return (
-    <span className="inline-flex items-center gap-1.5 rounded-full bg-gray-100 px-2 py-0.5 text-[11px] font-medium tabular-nums text-gray-500 dark:bg-gray-800/60 dark:text-gray-400">
-      <Loader2 className="h-3 w-3 animate-spin text-purple-500" />
+    <span className="inline-flex items-center gap-1.5 rounded-full bg-ui-sunken px-2 py-0.5 text-[11px] font-medium tabular-nums text-ui-ink-3">
+      <Loader2 className="h-3 w-3 animate-spin text-ui-accent" />
       {formatThinking(seconds)}
     </span>
   );

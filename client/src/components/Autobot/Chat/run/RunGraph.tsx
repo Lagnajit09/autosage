@@ -2,7 +2,7 @@
  * Live execution graph (the new piece in X14). A read-only ReactFlow canvas
  * that reuses the workflow's saved node/edge LAYOUT (positions from the
  * builder) and colors each node live from the run's `nodeStatuses`:
- * running (blue, pulsing edges) → success (emerald) / failed (red) / skipped
+ * running (accent, pulsing edges) → success (ok) / failed (bad) / skipped
  * (dimmed branch). It is intentionally NOT the editable builder canvas — no
  * drag, connect, or select — just a status view.
  *
@@ -35,7 +35,6 @@ import {
 } from "lucide-react";
 import { useAuth } from "@clerk/clerk-react";
 
-import { useTheme } from "@/contexts/theme/theme-context";
 import { cn } from "@/lib/utils";
 import type { WorkflowData } from "@/utils/types";
 import {
@@ -62,20 +61,20 @@ const kindIcon = (kind: string) =>
 const StatusGlyph = ({ v }: { v: RunVisual }) => {
   switch (v) {
     case "running":
-      return <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-500" />;
+      return <Loader2 className="h-3.5 w-3.5 animate-spin text-ui-accent" />;
     case "success":
-      return <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />;
+      return <CheckCircle2 className="h-3.5 w-3.5 text-ui-ok" />;
     case "failed":
-      return <XCircle className="h-3.5 w-3.5 text-red-500" />;
+      return <XCircle className="h-3.5 w-3.5 text-ui-bad" />;
     case "cancelled":
-      return <MinusCircle className="h-3.5 w-3.5 text-gray-400" />;
+      return <MinusCircle className="h-3.5 w-3.5 text-ui-ink-3" />;
     default:
-      return <Circle className="h-3.5 w-3.5 text-gray-300 dark:text-gray-600" />;
+      return <Circle className="h-3.5 w-3.5 text-ui-line-strong" />;
   }
 };
 
 const handleCls =
-  "!h-2.5 !w-2.5 !border-2 !border-white dark:!border-gray-900 !bg-gray-300 dark:!bg-gray-600";
+  "!h-2.5 !w-2.5 !border-2 !border-ui-panel !bg-ui-line-strong";
 
 const RunFlowNode = ({ data }: NodeProps<RunFlowNodeType>) => {
   const v = toVisualStatus(data.status);
@@ -88,16 +87,16 @@ const RunFlowNode = ({ data }: NodeProps<RunFlowNodeType>) => {
   return (
     <div
       className={cn(
-        "relative flex min-w-[176px] max-w-[230px] overflow-hidden rounded-xl border-2 bg-white shadow-sm transition-all dark:bg-gray-900",
-        lit ? theme.ring : "border-gray-200 dark:border-gray-700",
+        "relative flex min-w-[176px] max-w-[230px] overflow-hidden rounded-lg border-2 bg-ui-panel shadow-sm transition-all",
+        lit ? theme.ring : "border-ui-line",
       )}
     >
       <Handle type="target" position={Position.Left} className={handleCls} />
-      <div className={cn("w-1.5 shrink-0", accent.bar)} />
+      <div className={cn("w-1 shrink-0", accent.bar)} />
       <div className="min-w-0 flex-1 p-3">
         <div className="mb-2 flex items-center gap-2">
-          <Icon className="h-3.5 w-3.5 shrink-0 text-gray-500 dark:text-gray-400" />
-          <span className="truncate text-xs font-semibold text-gray-900 dark:text-gray-100">
+          <Icon className="h-3.5 w-3.5 shrink-0 text-ui-ink-3" />
+          <span className="truncate text-xs font-semibold text-ui-ink">
             {data.label}
           </span>
         </div>
@@ -112,7 +111,7 @@ const RunFlowNode = ({ data }: NodeProps<RunFlowNodeType>) => {
           </span>
           <div className="flex items-center gap-1.5">
             {data.duration != null && (
-              <span className="font-mono text-[10px] text-gray-400 dark:text-gray-500">
+              <span className="font-mono text-[11px] text-ui-ink-3">
                 {formatDuration(data.duration)}
               </span>
             )}
@@ -126,13 +125,13 @@ const RunFlowNode = ({ data }: NodeProps<RunFlowNodeType>) => {
             id="true"
             type="source"
             position={Position.Right}
-            className="!h-2.5 !w-2.5 !border-2 !border-white !bg-emerald-500 dark:!border-gray-900"
+            className="!h-2.5 !w-2.5 !border-2 !border-ui-panel !bg-ui-ok"
           />
           <Handle
             id="false"
             type="source"
             position={Position.Bottom}
-            className="!h-2.5 !w-2.5 !border-2 !border-white !bg-red-500 dark:!border-gray-900"
+            className="!h-2.5 !w-2.5 !border-2 !border-ui-panel !bg-ui-bad"
           />
         </>
       ) : (
@@ -145,7 +144,7 @@ const RunFlowNode = ({ data }: NodeProps<RunFlowNodeType>) => {
 const nodeTypes = { run: RunFlowNode };
 
 const CenteredMsg = ({ children }: { children: ReactNode }) => (
-  <div className="flex h-full items-center justify-center gap-2 p-6 text-sm text-gray-500 dark:text-gray-400">
+  <div className="flex h-full items-center justify-center gap-2 p-6 text-sm text-ui-ink-3">
     {children}
   </div>
 );
@@ -161,7 +160,6 @@ const RunGraphInner = ({
   nodeStatuses,
   nodeDurations,
 }: RunGraphProps) => {
-  const { isDark } = useTheme();
   const { getToken } = useAuth();
   const [graph, setGraph] = useState<WorkflowData | null>(
     () => getCachedWorkflowDef(workflowId),
@@ -211,7 +209,8 @@ const RunGraphInner = ({
     if (!graph) return [];
     return graph.edges.map((e) => {
       const skipped = nodeStatuses[e.target] === "skipped";
-      const stroke = e.style?.stroke || (isDark ? "#4B5563" : "#9CA3AF");
+      // Token-driven so it follows the theme without a re-render.
+      const stroke = e.style?.stroke || "rgb(var(--ui-ink-3) / 0.6)";
       return {
         id: e.id,
         source: e.source,
@@ -229,12 +228,12 @@ const RunGraphInner = ({
         },
       };
     });
-  }, [graph, nodeStatuses, isDark]);
+  }, [graph, nodeStatuses]);
 
   if (loading)
     return (
       <CenteredMsg>
-        <Loader2 className="h-5 w-5 animate-spin text-purple-500" />
+        <Loader2 className="h-5 w-5 animate-spin text-ui-accent" />
         Loading graph…
       </CenteredMsg>
     );
@@ -254,12 +253,12 @@ const RunGraphInner = ({
       nodesConnectable={false}
       elementsSelectable={false}
       proOptions={{ hideAttribution: true }}
-      className="bg-gray-50 dark:bg-black/20"
+      className="bg-ui-canvas"
     >
-      <Background color={isDark ? "#363636" : "#cbd5e1"} gap={28} size={1.5} />
+      <Background color="rgb(var(--ui-line-strong))" gap={28} size={1.5} />
       <Controls
         showInteractive={false}
-        className="rounded-lg border border-gray-200 shadow-sm dark:border-gray-800 [&>button]:border-gray-200 [&>button]:bg-white [&>button]:text-gray-700 dark:[&>button]:border-gray-700 dark:[&>button]:bg-gray-800 dark:[&>button]:text-gray-200"
+        className="overflow-hidden rounded-md border border-ui-line shadow-sm [&>button]:border-ui-line [&>button]:bg-ui-raised [&>button]:fill-ui-ink-2 [&>button]:text-ui-ink-2 [&>button:hover]:bg-ui-hover"
       />
     </ReactFlow>
   );

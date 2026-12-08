@@ -25,9 +25,9 @@ import type { NeedsParam } from "./runTypes";
 const PASSWORD_MASK = "*****";
 
 /** Inline editable-input classes — fixed width so a row reads
- * "label …… input"; neutral surface, purple focus, theme-aware. */
+ * "label …… input"; sunken surface, accent focus, theme tokens. */
 const INPUT_CLASS =
-  "w-36 shrink-0 rounded-md border border-gray-300 bg-white px-2 py-1.5 text-xs text-gray-800 placeholder:text-gray-400 transition-colors focus:border-purple-400 focus:outline-none focus:ring-2 focus:ring-purple-400/30 disabled:cursor-not-allowed disabled:opacity-60 dark:border-gray-700 dark:bg-gray-900/50 dark:text-gray-100 dark:placeholder:text-gray-500 sm:w-44";
+  "w-36 shrink-0 rounded-md border border-ui-line-strong bg-ui-sunken px-2 py-1.5 text-xs text-ui-ink placeholder:text-ui-ink-3 transition-colors focus:border-ui-accent focus:outline-none focus:ring-2 focus:ring-ui-accent/40 disabled:cursor-not-allowed disabled:opacity-60 sm:w-44";
 
 /** Inline " (node_name [type])" suffix after a param name, so the user knows
  * which step the value feeds without breaking the single-line row. */
@@ -70,7 +70,7 @@ export const ParamGrid = ({
   const entries = Object.entries(values || {});
   if (!entries.length)
     return (
-      <p className="text-xs italic text-gray-400 dark:text-gray-500">
+      <p className="text-xs italic text-ui-ink-3">
         No parameters.
       </p>
     );
@@ -81,15 +81,15 @@ export const ParamGrid = ({
         return (
           <div
             key={k}
-            className="min-w-0 rounded-lg border border-gray-200 bg-gray-50/70 px-3 py-2 dark:border-gray-800 dark:bg-gray-900/40"
+            className="min-w-0 rounded-md border border-ui-line bg-ui-sunken px-3 py-2"
           >
-            <div className="flex items-center gap-1.5 text-[11px] font-medium text-gray-500 dark:text-gray-400">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-ui-ink-3">
               {secret && <Lock className="h-3 w-3 shrink-0" />}
               <span className="truncate" title={k}>
                 {k}
               </span>
             </div>
-            <div className="mt-0.5 break-words font-mono text-xs text-gray-800 dark:text-gray-200">
+            <div className="mt-0.5 break-words font-mono text-xs text-ui-ink">
               {secret ? "•••••••" : formatValue(v)}
             </div>
           </div>
@@ -121,16 +121,16 @@ export const SecretField = ({
   hint,
   param,
 }: SecretFieldProps) => (
-  <div className="flex items-center gap-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 dark:border-amber-800/60 dark:bg-amber-950/10">
-    <Lock className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+  <div className="flex items-center gap-3 rounded-md border border-ui-warn/30 bg-ui-warn/10 px-3 py-2">
+    <Lock className="h-3.5 w-3.5 shrink-0 text-ui-warn" />
     <p className="min-w-0 flex-1 truncate text-xs" title={name}>
-      <span className="font-semibold text-amber-800 dark:text-amber-300">
+      <span className="font-semibold text-ui-ink">
         {name}
       </span>
       {param && (
         <MetaLabel
           param={param}
-          className="text-amber-600/70 dark:text-amber-400/60"
+          className="text-ui-ink-3"
         />
       )}
     </p>
@@ -142,7 +142,7 @@ export const SecretField = ({
       placeholder={hint ?? "••••••"}
       autoComplete="off"
       aria-label={`Secret value for ${name}`}
-      className="w-36 shrink-0 rounded-md border border-amber-300 bg-white/90 px-2 py-1.5 text-xs text-gray-800 placeholder:text-gray-400 transition-colors focus:border-amber-400 focus:outline-none focus:ring-2 focus:ring-amber-400/30 disabled:cursor-not-allowed disabled:opacity-60 dark:border-amber-800/60 dark:bg-gray-900/60 dark:text-gray-100 sm:w-44"
+      className="w-36 shrink-0 rounded-md border border-ui-warn/40 bg-ui-panel px-2 py-1.5 text-xs text-ui-ink placeholder:text-ui-ink-3 transition-colors focus:border-ui-warn focus:outline-none focus:ring-2 focus:ring-ui-warn/30 disabled:cursor-not-allowed disabled:opacity-60 sm:w-44"
     />
   </div>
 );
@@ -159,20 +159,20 @@ export const ParamInput = ({ param, value, onChange }: ParamInputProps) => {
   const hint = param.has_default ? "Leave blank for default" : "value";
 
   return (
-    <div className="flex items-center gap-3 rounded-lg border border-gray-200 bg-gray-50/70 px-3 py-2 dark:border-gray-700 dark:bg-gray-900/20">
+    <div className="flex items-center gap-3 rounded-md border border-ui-line bg-ui-panel px-3 py-2">
       <p className="min-w-0 flex-1 truncate text-xs" title={param.name}>
-        <span className="font-semibold text-gray-700 dark:text-gray-200">
+        <span className="font-semibold text-ui-ink">
           {param.name}
         </span>
-        <MetaLabel param={param} className="text-gray-400 dark:text-gray-500" />
+        <MetaLabel param={param} className="text-ui-ink-3" />
       </p>
       {t === "boolean" ? (
-        <label className="inline-flex shrink-0 cursor-pointer items-center gap-2 text-xs text-gray-600 dark:text-gray-300">
+        <label className="inline-flex shrink-0 cursor-pointer items-center gap-2 text-xs text-ui-ink-2">
           <input
             type="checkbox"
             checked={value === "true"}
             onChange={(e) => onChange(e.target.checked ? "true" : "false")}
-            className="h-4 w-4 rounded border-gray-300 text-purple-600 focus:ring-purple-400/40 dark:border-gray-600 dark:bg-gray-800"
+            className="h-4 w-4 rounded border-ui-line-strong bg-ui-sunken accent-ui-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
           />
           {value === "true" ? "true" : "false"}
         </label>
@@ -194,14 +194,14 @@ export const ParamInput = ({ param, value, onChange }: ParamInputProps) => {
 /** Read-only inline row for an `output` (node-reference) param — not editable;
  * the value is resolved from a previous node's output at run time. */
 export const OutputRefChip = ({ param }: { param: NeedsParam }) => (
-  <div className="flex items-center gap-3 rounded-lg border border-gray-200 bg-gray-50/70 px-3 py-2 dark:border-gray-700 dark:bg-gray-900/20">
+  <div className="flex items-center gap-3 rounded-md border border-ui-line bg-ui-panel px-3 py-2">
     <p className="min-w-0 flex-1 truncate text-xs" title={param.name}>
-      <span className="font-semibold text-gray-700 dark:text-gray-200">
+      <span className="font-semibold text-ui-ink">
         {param.name}
       </span>
-      <MetaLabel param={param} className="text-gray-400 dark:text-gray-500" />
+      <MetaLabel param={param} className="text-ui-ink-3" />
     </p>
-    <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-blue-50 px-2 py-1 text-[11px] font-medium text-blue-600 dark:bg-blue-900/20 dark:text-blue-400">
+    <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-ui-line bg-ui-sunken px-2 py-0.5 text-[11px] font-medium text-ui-ink-2">
       <CornerUpRight className="h-3 w-3" />
       from previous step
     </span>

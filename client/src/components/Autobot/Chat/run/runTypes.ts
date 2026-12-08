@@ -141,8 +141,9 @@ export const toVisualStatus = (status: string | null | undefined): RunVisual => 
 export const isTerminalStatus = (status: string | null | undefined): boolean =>
   TERMINAL.has((status || "").toLowerCase());
 
-/** Tailwind class bundles per visual status — tuned to match the existing
- * execution/workflow palette (emerald/blue/amber/red), light + dark. */
+/** Tailwind class bundles per visual status, built on the theme `ui-*` tokens
+ * (each defined per theme, so no `dark:` twins are needed). Running uses the
+ * accent; success/failed use ok/bad. Status always ships with a label/glyph. */
 export interface StatusTheme {
   label: string;
   /** pill background + text + border */
@@ -157,42 +158,43 @@ export interface StatusTheme {
 export const STATUS_THEME: Record<RunVisual, StatusTheme> = {
   queued: {
     label: "Queued",
-    pill: "bg-gray-100 text-gray-600 border-gray-200 dark:bg-gray-800/60 dark:text-gray-300 dark:border-gray-700",
-    dot: "bg-gray-400",
-    ring: "border-gray-300 dark:border-gray-600",
-    text: "text-gray-500 dark:text-gray-400",
+    pill: "bg-ui-sunken text-ui-ink-2 border-ui-line",
+    dot: "bg-ui-ink-3",
+    ring: "border-ui-line-strong",
+    text: "text-ui-ink-3",
   },
   running: {
     label: "Running",
-    pill: "bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800/60",
-    dot: "bg-blue-500",
-    ring: "border-blue-400 dark:border-blue-500 shadow-[0_0_18px_rgba(59,130,246,0.35)]",
-    text: "text-blue-600 dark:text-blue-400",
+    pill: "bg-ui-accent-soft text-ui-accent-ink border-ui-accent/30",
+    dot: "bg-ui-accent",
+    ring: "border-ui-accent ring-4 ring-ui-accent/15",
+    text: "text-ui-accent",
   },
   success: {
     label: "Success",
-    pill: "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800/60",
-    dot: "bg-emerald-500",
-    ring: "border-emerald-400 dark:border-emerald-500 shadow-[0_0_18px_rgba(16,185,129,0.3)]",
-    text: "text-emerald-600 dark:text-emerald-400",
+    pill: "bg-ui-ok/10 text-ui-ok border-ui-ok/30",
+    dot: "bg-ui-ok",
+    ring: "border-ui-ok/70",
+    text: "text-ui-ok",
   },
   failed: {
     label: "Failed",
-    pill: "bg-red-50 text-red-700 border-red-200 dark:bg-red-950/40 dark:text-red-300 dark:border-red-800/60",
-    dot: "bg-red-500",
-    ring: "border-red-400 dark:border-red-500 shadow-[0_0_18px_rgba(239,68,68,0.35)]",
-    text: "text-red-600 dark:text-red-400",
+    pill: "bg-ui-bad/10 text-ui-bad border-ui-bad/30",
+    dot: "bg-ui-bad",
+    ring: "border-ui-bad/70 ring-4 ring-ui-bad/10",
+    text: "text-ui-bad",
   },
   cancelled: {
     label: "Cancelled",
-    pill: "bg-gray-100 text-gray-500 border-gray-200 dark:bg-gray-800/60 dark:text-gray-400 dark:border-gray-700",
-    dot: "bg-gray-400",
-    ring: "border-gray-300 dark:border-gray-600 opacity-70",
-    text: "text-gray-500 dark:text-gray-400",
+    pill: "bg-ui-sunken text-ui-ink-3 border-ui-line",
+    dot: "bg-ui-ink-3",
+    ring: "border-ui-line-strong opacity-70",
+    text: "text-ui-ink-3",
   },
 };
 
-/** Per-node-kind accent (matches the workflow builder: emerald/blue/amber). */
+/** Per-node-kind accent — node-type identity colours, kept literal to match
+ * the workflow builder (emerald/blue/amber). Not status — don't map to ui-ok/warn. */
 export const NODE_KIND_ACCENT: Record<string, { tag: string; bar: string }> = {
   trigger: {
     tag: "bg-emerald-50 text-emerald-600 border-emerald-100 dark:bg-emerald-900/20 dark:text-emerald-400 dark:border-emerald-800",

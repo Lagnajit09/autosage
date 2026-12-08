@@ -208,7 +208,7 @@ const AutobotArchived = () => {
                         >
                           <button
                             type="button"
-                            onClick={() => navigate(`/ai/autobot/${thread.id}`)}
+                            onClick={() => navigate(`/agent/autobot/${thread.id}`)}
                             className="flex-1 min-w-0 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-500 rounded"
                           >
                             <p className="truncate font-medium text-sm sm:text-base text-gray-900 dark:text-white">

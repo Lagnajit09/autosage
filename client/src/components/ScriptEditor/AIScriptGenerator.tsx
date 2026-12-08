@@ -6,7 +6,7 @@
  *
  * Thread lifecycle:
  *   - Lazily created on first prompt with `is_archived: true` so it
- *     stays out of the main /ai/autobot history sidebar.
+ *     stays out of the main /agent/autobot history sidebar.
  *   - Held in component state — fresh thread per page load (no
  *     localStorage persistence).
  *
@@ -180,7 +180,7 @@ const AIScriptGenerator: React.FC<AIScriptGeneratorProps> = ({
   const [streamError, setStreamError] = useState<string | null>(null);
 
   // ── BYO LLM state ──────────────────────────────────────────────────
-  // Same shape as the main /ai/autobot Interface picker — keeps the
+  // Same shape as the main /agent/autobot Interface picker — keeps the
   // UX consistent. `selectedConfigId` is the per-thread choice; null
   // means "fall through to UserSettings.default_llm_config or admin".
   // We load configs + settings ONCE on mount; if the user adds a new
@@ -287,7 +287,7 @@ const AIScriptGenerator: React.FC<AIScriptGeneratorProps> = ({
 
       // Lazily mint the thread on the first prompt. `is_archived: true`
       // keeps it out of the main chat history sidebar — the user never
-      // sees this thread in /ai/autobot. The system_prompt_override is
+      // sees this thread in /agent/autobot. The system_prompt_override is
       // appended to the base Autosage prompt (NOT replacing it), so the
       // LLM keeps its workflow / script / trigger domain knowledge AND
       // gets the script-scope constraint we add here.
@@ -733,7 +733,7 @@ const AssistantBubble = ({
               const isInline = !match;
               return isInline ? (
                 <code
-                  className="px-1 py-0.5 text-purple-700 dark:text-purple-300/80 bg-gray-200/60 dark:bg-gray-700/60 rounded text-[11px] font-mono"
+                  className="mx-px rounded-md border border-ui-line bg-ui-sunken px-[0.4em] py-[0.1em] font-mono text-[0.92em] font-normal text-ui-accent-ink [overflow-wrap:anywhere] before:content-none after:content-none"
                   {...rest}
                 >
                   {children}

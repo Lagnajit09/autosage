@@ -26,6 +26,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { DocsLink } from "@/components/DocsLink";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
@@ -110,21 +111,22 @@ const ThreadSettingsModal = ({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[560px] bg-gray-50 dark:bg-[#171717] dark:border-gray-800 max-h-[90vh] overflow-y-auto">
+      <DialogContent className="sm:max-w-[560px] rounded-lg bg-ui-raised border-ui-line max-h-[90vh] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle className="dark:text-gray-200">
+          <DialogTitle className="text-ui-ink">
             Thread settings
           </DialogTitle>
-          <DialogDescription className="dark:text-gray-400">
+          <DialogDescription className="text-ui-ink-3">
             Applies only to this conversation. To change defaults for every
-            new chat, use Customize.
+            new chat, use Customize.{" "}
+            <DocsLink to="threadOverrides" />
           </DialogDescription>
         </DialogHeader>
 
         <div className="mt-2 space-y-5">
           {/* ── Model ──────────────────────────────────────────────── */}
           <div className="space-y-2">
-            <Label className="dark:text-gray-300">Model for this chat</Label>
+            <Label className="text-ui-ink-2">Model for this chat</Label>
             <div>
               <ModelPicker
                 selectedConfigId={llmConfigId}
@@ -134,7 +136,7 @@ const ThreadSettingsModal = ({
                 onChange={setLlmConfigId}
               />
             </div>
-            <p className="text-[11px] text-gray-500 dark:text-gray-400">
+            <p className="text-[11px] text-ui-ink-3">
               {configs.length === 0
                 ? "No personal keys yet. Add one in Customize → LLM Keys to pick a specific model here."
                 : "Which provider key handles this conversation. Default falls through to your global preference."}
@@ -146,15 +148,15 @@ const ThreadSettingsModal = ({
             <div className="flex items-center justify-between">
               <Label
                 htmlFor="thread-system-prompt"
-                className="dark:text-gray-300"
+                className="text-ui-ink-2"
               >
                 System prompt addendum
               </Label>
               <span
                 className={`text-[11px] tabular-nums ${
                   tooLong
-                    ? "text-red-600 dark:text-red-400"
-                    : "text-gray-500 dark:text-gray-400"
+                    ? "text-ui-bad"
+                    : "text-ui-ink-3"
                 }`}
               >
                 {override.length.toLocaleString()} / {MAX_LEN.toLocaleString()}
@@ -166,18 +168,18 @@ const ThreadSettingsModal = ({
               onChange={(e) => setOverride(e.target.value)}
               placeholder='e.g. "We&apos;re debugging the prod-db-1 migration today — assume Postgres 14 and zero downtime constraints."'
               rows={7}
-              className="dark:bg-gray-800 dark:border-gray-700 dark:text-gray-200 min-h-[140px] resize-y"
+              className="bg-ui-sunken border-ui-line text-ui-ink placeholder:text-ui-ink-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40 min-h-[140px] resize-y"
               disabled={saving || !thread}
             />
             <div className="flex items-center justify-between gap-2">
-              <p className="text-[11px] text-gray-500 dark:text-gray-400">
+              <p className="text-[11px] text-ui-ink-3">
                 Added on top of your global system prompt for this chat only.
               </p>
               <button
                 type="button"
                 onClick={handleClearPrompt}
                 disabled={saving || override.length === 0}
-                className="text-[11px] text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+                className="rounded text-[11px] text-ui-ink-3 hover:text-ui-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40 disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
               >
                 Clear
               </button>
@@ -190,14 +192,14 @@ const ThreadSettingsModal = ({
             variant="outline"
             onClick={() => onOpenChange(false)}
             disabled={saving}
-            className="dark:bg-transparent dark:text-gray-300 dark:hover:bg-gray-800 dark:border-gray-700"
+            className="border-ui-line bg-transparent text-ui-ink-2 hover:bg-ui-hover hover:text-ui-ink"
           >
             Cancel
           </Button>
           <Button
             onClick={() => void handleSave()}
             disabled={saving || !thread || !dirty || tooLong}
-            className="bg-black text-white hover:bg-gray-800 dark:bg-white dark:text-black dark:hover:bg-gray-200"
+            className="bg-ui-ink text-ui-canvas hover:bg-ui-ink/90"
           >
             {saving ? (
               <>

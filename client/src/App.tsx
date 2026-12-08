@@ -103,6 +103,14 @@ const LegacyAgentDashboardRedirect = () => {
   return <Navigate to={{ pathname: "/agent/dashboard", search }} replace />;
 };
 
+// Autobot moved from /ai/autobot to /agent/autobot (next to the Agent
+// Dashboard). Keeps the rest of the path (/archived, /<thread id>) and query.
+const LegacyAutobotRedirect = () => {
+  const { pathname, search } = useLocation();
+  const rest = pathname.replace(/^\/ai\/autobot/, "");
+  return <Navigate to={{ pathname: `/agent/autobot${rest}`, search }} replace />;
+};
+
 const App = () => {
   const PUBLISHABLE_KEY = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY;
 
@@ -142,21 +150,26 @@ const App = () => {
                     />
                     <Route path="/raw/:id" element={<ScriptViewer />} />
                     <Route path="/execution-logs" element={<ExecutionLogs />} />
-                    <Route path="/ai/autobot" element={<AutobotChat />} />
+                    {/* Autobot and its dashboard live under /agent/. */}
+                    <Route path="/agent/autobot" element={<AutobotChat />} />
+                    <Route
+                      path="/agent/autobot/archived"
+                      element={<AutobotArchived />}
+                    />
+                    <Route path="/agent/autobot/:id" element={<AutobotChat />} />
                     {/* Usage for Autobot (web) and SageCode (terminal). */}
                     <Route
                       path="/agent/dashboard"
                       element={<AutobotDashboard />}
                     />
+                    {/* Old /ai/autobot addresses (bookmarks, remembered
+                        last page) redirect to their new homes. */}
                     <Route
                       path="/ai/autobot/dashboard"
                       element={<LegacyAgentDashboardRedirect />}
                     />
-                    <Route
-                      path="/ai/autobot/archived"
-                      element={<AutobotArchived />}
-                    />
-                    <Route path="/ai/autobot/:id" element={<AutobotChat />} />
+                    <Route path="/ai/autobot/*" element={<LegacyAutobotRedirect />} />
+                    <Route path="/ai/autobot" element={<LegacyAutobotRedirect />} />
                     <Route path="/settings" element={<Settings />} />
                     <Route path="/profile" element={<Profile />} />
                     <Route path="/plans" element={<Plans />} />

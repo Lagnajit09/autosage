@@ -22,7 +22,7 @@ export interface RouteMeta {
 /**
  * Ordered most-specific → least-specific. `resolveRouteMeta` returns the first
  * match, so nested/dynamic routes must precede their broader siblings
- * (e.g. "/ai/autobot/archived" before "/ai/autobot/:id").
+ * (e.g. "/agent/autobot/archived" before "/agent/autobot/:id").
  */
 export const ROUTE_META: RouteMeta[] = [
   // ---- Public, indexable ---------------------------------------------------
@@ -90,9 +90,9 @@ export const ROUTE_META: RouteMeta[] = [
   { pattern: "/raw/:id", title: "Raw Script", noIndex: true },
   { pattern: "/execution-logs", title: "Execution Logs", noIndex: true },
   { pattern: "/agent/dashboard", title: "Agent Dashboard", noIndex: true },
-  { pattern: "/ai/autobot/archived", title: "Autobot Archive", noIndex: true },
-  { pattern: "/ai/autobot/:id", title: "Autobot", noIndex: true },
-  { pattern: "/ai/autobot", title: "Autobot", noIndex: true },
+  { pattern: "/agent/autobot/archived", title: "Autobot Archive", noIndex: true },
+  { pattern: "/agent/autobot/:id", title: "Autobot", noIndex: true },
+  { pattern: "/agent/autobot", title: "Autobot", noIndex: true },
   { pattern: "/settings", title: "Settings", noIndex: true },
   { pattern: "/profile", title: "Profile", noIndex: true },
   { pattern: "/plans", title: "Plans & Pricing", noIndex: true },

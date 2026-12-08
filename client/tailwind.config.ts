@@ -21,6 +21,26 @@ export default {
   	},
   	extend: {
   		colors: {
+  			// Autosage UI tokens — roles defined per theme in index.css.
+  			ui: {
+  				canvas: 'rgb(var(--ui-canvas) / <alpha-value>)',
+  				panel: 'rgb(var(--ui-panel) / <alpha-value>)',
+  				raised: 'rgb(var(--ui-raised) / <alpha-value>)',
+  				sunken: 'rgb(var(--ui-sunken) / <alpha-value>)',
+  				hover: 'rgb(var(--ui-hover) / <alpha-value>)',
+  				line: 'rgb(var(--ui-line) / <alpha-value>)',
+  				'line-strong': 'rgb(var(--ui-line-strong) / <alpha-value>)',
+  				ink: 'rgb(var(--ui-ink) / <alpha-value>)',
+  				'ink-2': 'rgb(var(--ui-ink-2) / <alpha-value>)',
+  				'ink-3': 'rgb(var(--ui-ink-3) / <alpha-value>)',
+  				accent: 'rgb(var(--ui-accent) / <alpha-value>)',
+  				'accent-soft': 'rgb(var(--ui-accent-soft) / <alpha-value>)',
+  				'accent-ink': 'rgb(var(--ui-accent-ink) / <alpha-value>)',
+  				'on-accent': 'rgb(var(--ui-on-accent) / <alpha-value>)',
+  				ok: 'rgb(var(--ui-ok) / <alpha-value>)',
+  				warn: 'rgb(var(--ui-warn) / <alpha-value>)',
+  				bad: 'rgb(var(--ui-bad) / <alpha-value>)'
+  			},
   			border: 'hsl(var(--border))',
   			input: 'hsl(var(--input))',
   			ring: 'hsl(var(--ring))',

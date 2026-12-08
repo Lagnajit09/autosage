@@ -54,17 +54,17 @@ const ShareModal: React.FC<ShareModalProps> = ({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md bg-gray-200 dark:bg-[#171717] dark:border-gray-900">
+      <DialogContent className="sm:max-w-md rounded-lg bg-ui-raised border-ui-line">
         <DialogHeader>
-          <DialogTitle className="dark:text-gray-200">Share</DialogTitle>
-          <DialogDescription className="dark:text-gray-400">
+          <DialogTitle className="text-ui-ink">Share</DialogTitle>
+          <DialogDescription className="text-ui-ink-3">
             Share this conversation with others
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-10">
           <div className="flex items-center gap-2">
-            <div className="flex-1 p-3 bg-gray-100 dark:bg-gray-800 rounded-md border border-gray-200 dark:border-gray-700">
-              <p className="text-sm text-gray-700 dark:text-gray-300 break-all">
+            <div className="flex-1 p-3 bg-ui-sunken rounded-md border border-ui-line">
+              <p className="text-sm text-ui-ink-2 break-all">
                 {linkToShare}
               </p>
             </div>
@@ -74,11 +74,11 @@ const ShareModal: React.FC<ShareModalProps> = ({
               <Button
                 onClick={handleCopyLink}
                 variant="outline"
-                className="w-10 h-10 rounded-full flex items-center justify-center dark:bg-gray-800/60 dark:text-gray-200 dark:hover:bg-gray-800/80 border-none"
+                className="w-10 h-10 rounded-full flex items-center justify-center border border-ui-line bg-ui-panel text-ui-ink-2 shadow-none hover:bg-ui-hover hover:text-ui-ink focus-visible:ring-2 focus-visible:ring-ui-accent/40"
               >
                 <Copy className="w-4 h-4" />
               </Button>
-              <p className="text-xs text-gray-700 dark:text-gray-300">
+              <p className="text-xs text-ui-ink-2">
                 {copied ? "Copied!" : "Copy Link"}
               </p>
             </div>
@@ -86,21 +86,21 @@ const ShareModal: React.FC<ShareModalProps> = ({
               <Button
                 onClick={handleXShare}
                 variant="outline"
-                className="w-10 h-10 rounded-full flex items-center justify-center dark:bg-gray-800/60 dark:text-gray-200 dark:hover:bg-gray-800/80 border-none"
+                className="w-10 h-10 rounded-full flex items-center justify-center border border-ui-line bg-ui-panel text-ui-ink-2 shadow-none hover:bg-ui-hover hover:text-ui-ink focus-visible:ring-2 focus-visible:ring-ui-accent/40"
               >
                 <X className="w-4 h-4" />
               </Button>
-              <p className="text-xs text-gray-700 dark:text-gray-300">X</p>
+              <p className="text-xs text-ui-ink-2">X</p>
             </div>
             <div className="flex flex-col items-center gap-2">
               <Button
                 onClick={handleLinkedInShare}
                 variant="outline"
-                className="w-10 h-10 rounded-full flex items-center justify-center dark:bg-gray-800/60 dark:text-gray-200 dark:hover:bg-gray-800/80 border-none"
+                className="w-10 h-10 rounded-full flex items-center justify-center border border-ui-line bg-ui-panel text-ui-ink-2 shadow-none hover:bg-ui-hover hover:text-ui-ink focus-visible:ring-2 focus-visible:ring-ui-accent/40"
               >
                 <Linkedin className="w-4 h-4" />
               </Button>
-              <p className="text-xs text-gray-700 dark:text-gray-300">
+              <p className="text-xs text-ui-ink-2">
                 LinkedIn
               </p>
             </div>

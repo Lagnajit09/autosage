@@ -115,21 +115,21 @@ const ExecutionHistoryList = ({ result }: { result: Record<string, unknown> }) =
   const shown = rows.slice(0, 8);
 
   return (
-    <div className="my-1 w-full max-w-xl overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm dark:border-gray-800 dark:bg-gray-900/60">
-      <div className="flex items-center gap-2 border-b border-gray-100 px-3.5 py-2.5 dark:border-gray-800">
-        <HistoryIcon className="h-4 w-4 text-purple-500" />
-        <span className="text-sm font-semibold text-gray-900 dark:text-gray-100">
+    <div className="my-1 w-full max-w-xl overflow-hidden rounded-lg border border-ui-line bg-ui-panel shadow-sm">
+      <div className="flex items-center gap-2 border-b border-ui-line px-3.5 py-2.5">
+        <HistoryIcon className="h-4 w-4 text-ui-accent" />
+        <span className="text-sm font-semibold text-ui-ink">
           Recent executions
         </span>
-        <span className="ml-auto text-[11px] text-gray-400">{total} total</span>
+        <span className="ml-auto text-[11px] text-ui-ink-3">{total} total</span>
       </div>
 
       {shown.length === 0 ? (
-        <p className="px-3.5 py-4 text-xs text-gray-500 dark:text-gray-400">
+        <p className="px-3.5 py-4 text-xs text-ui-ink-3">
           No executions found.
         </p>
       ) : (
-        <ul className="divide-y divide-gray-100 dark:divide-gray-800">
+        <ul className="divide-y divide-ui-line">
           {shown.map((row, i) => {
             const kind: RunKind = row.tag === "script" ? "script" : "workflow";
             const Icon = kind === "script" ? Terminal : Workflow;
@@ -140,17 +140,17 @@ const ExecutionHistoryList = ({ result }: { result: Record<string, unknown> }) =
                   onClick={() =>
                     row.id && seedPrompt(`Investigate ${kind} run ${row.id}`)
                   }
-                  className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-gray-50 dark:hover:bg-gray-800/50"
+                  className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-ui-hover focus-visible:bg-ui-hover focus-visible:outline-none"
                 >
-                  <Icon className="h-3.5 w-3.5 shrink-0 text-gray-400" />
-                  <span className="min-w-0 flex-1 truncate text-xs font-medium text-gray-700 dark:text-gray-200">
+                  <Icon className="h-3.5 w-3.5 shrink-0 text-ui-ink-3" />
+                  <span className="min-w-0 flex-1 truncate text-xs font-medium text-ui-ink">
                     {row.name || `${kind} run`}
                   </span>
                   {row.status && (
                     <StatusPill status={row.status} />
                   )}
                   {row.created_at && (
-                    <span className="hidden shrink-0 text-[11px] text-gray-400 sm:inline">
+                    <span className="hidden shrink-0 text-[11px] text-ui-ink-3 sm:inline">
                       {fmtWhen(row.created_at)}
                     </span>
                   )}
@@ -169,7 +169,7 @@ const ExecutionHistoryList = ({ result }: { result: Record<string, unknown> }) =
                           openRun(row.id, kind);
                         }
                       }}
-                      className="shrink-0 rounded p-0.5 text-gray-400 hover:text-purple-600 dark:hover:text-purple-400"
+                      className="shrink-0 rounded p-0.5 text-ui-ink-3 hover:text-ui-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
                     >
                       <ArrowUpRight className="h-3.5 w-3.5" />
                     </span>
@@ -181,7 +181,7 @@ const ExecutionHistoryList = ({ result }: { result: Record<string, unknown> }) =
         </ul>
       )}
       {total > shown.length && (
-        <p className="border-t border-gray-100 px-3.5 py-1.5 text-[11px] text-gray-400 dark:border-gray-800">
+        <p className="border-t border-ui-line px-3.5 py-1.5 text-[11px] text-ui-ink-3">
           Showing {shown.length} of {total}. Ask to see more or filter by status.
         </p>
       )}
@@ -217,14 +217,14 @@ const AwaitingSecretCard = ({
   const count = pending.params.length;
 
   return (
-    <div className="my-1 w-full max-w-xl overflow-hidden rounded-xl border border-purple-200 bg-purple-50/60 shadow-sm dark:border-purple-900/50 dark:bg-purple-950/20">
+    <div className="my-1 w-full max-w-xl overflow-hidden rounded-lg border border-ui-accent/30 bg-ui-accent-soft/60 shadow-sm">
       <div className="flex items-start gap-2.5 px-3.5 py-3">
-        <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-purple-500" />
+        <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-ui-accent" />
         <div className="min-w-0 flex-1">
-          <p className="text-sm font-semibold text-gray-900 dark:text-gray-100">
+          <p className="text-sm font-semibold text-ui-ink">
             Confirm to run · {pending.workflowName}
           </p>
-          <p className="mt-0.5 text-xs text-gray-600 dark:text-gray-400">
+          <p className="mt-0.5 text-xs text-ui-ink-2">
             Fill the secure form below the message box
             {count > 0
               ? ` to confirm ${count} value${count === 1 ? "" : "s"} and start this run.`
@@ -234,7 +234,7 @@ const AwaitingSecretCard = ({
           <button
             type="button"
             onClick={() => requestSecret(pending)}
-            className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-purple-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-purple-700"
+            className="mt-2 inline-flex items-center gap-1.5 rounded-md bg-ui-accent px-3 py-1.5 text-xs font-semibold text-ui-on-accent transition-colors hover:bg-ui-accent/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40 focus-visible:ring-offset-1"
           >
             <ShieldCheck className="h-3.5 w-3.5" />
             Open confirmation form

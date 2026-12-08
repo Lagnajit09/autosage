@@ -36,7 +36,7 @@ export const AutobotDashboardHeader = ({
     <div className="w-full flex items-center justify-between h-16 md:h-[6%] bg-transparent p-4 md:py-8 gap-2">
       <div className="flex items-center gap-2 md:gap-4 min-w-0">
         <SidebarTrigger className="md:hidden" />
-        <div className="text-xl md:text-2xl font-bold text-gray-900 dark:text-gray-100 truncate">
+        <div className="text-xl md:text-2xl font-bold text-ui-ink truncate">
           Agent Dashboard
         </div>
       </div>
@@ -44,21 +44,21 @@ export const AutobotDashboardHeader = ({
       <div className="flex items-center gap-1">
         <ToolTipIcon
           icon={
-            <MessageSquare className="w-5 h-5 md:w-6 md:h-6 text-gray-900 dark:text-gray-100" />
+            <MessageSquare className="w-5 h-5 md:w-6 md:h-6 text-ui-ink" />
           }
           tooltip="Open Autobot Chat"
-          onClick={() => navigate("/ai/autobot")}
+          onClick={() => navigate("/agent/autobot")}
         />
         <ToolTipIcon
           icon={
-            <Settings2 className="w-5 h-5 md:w-6 md:h-6 text-gray-900 dark:text-gray-100" />
+            <Settings2 className="w-5 h-5 md:w-6 md:h-6 text-ui-ink" />
           }
           tooltip="Customize"
           onClick={() => setShowCustomize(true)}
         />
         <ToolTipIcon
           icon={
-            <DatabaseZap className="w-5 h-5 md:w-6 md:h-6 text-gray-900 dark:text-gray-100" />
+            <DatabaseZap className="w-5 h-5 md:w-6 md:h-6 text-ui-ink" />
           }
           tooltip="Vault"
           onClick={() => setShowVault(true)}
@@ -66,9 +66,9 @@ export const AutobotDashboardHeader = ({
         <ToolTipIcon
           icon={
             isDark ? (
-              <Sun className="w-5 h-5 md:w-6 md:h-6 dark:text-gray-100" />
+              <Sun className="w-5 h-5 md:w-6 md:h-6 text-ui-ink" />
             ) : (
-              <Moon className="w-5 h-5 md:w-6 md:h-6 text-gray-900" />
+              <Moon className="w-5 h-5 md:w-6 md:h-6 text-ui-ink" />
             )
           }
           tooltip={isDark ? "Light Mode" : "Dark Mode"}
@@ -100,7 +100,7 @@ const ToolTipIcon = ({
     <TooltipTrigger asChild>
       <Button
         variant="outline"
-        className="bg-transparent hover:bg-[#a768d0]/20 dark:hover:bg-bg-tertiary/70 rounded-lg p-2 h-9 w-9 md:h-10 md:w-10 border-none outline-none shadow-none"
+        className="bg-transparent hover:bg-ui-hover rounded-md p-2 h-9 w-9 md:h-10 md:w-10 border-none outline-none shadow-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
         onClick={onClick}
       >
         {icon}

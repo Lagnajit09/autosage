@@ -49,7 +49,7 @@ const Highlight = ({ name, query }: { name: string; query: string }) => {
   return (
     <>
       {name.slice(0, at)}
-      <span className="font-semibold text-purple-700 dark:text-purple-300">
+      <span className="font-semibold text-ui-accent-ink">
         {name.slice(at, at + q.length)}
       </span>
       {name.slice(at + q.length)}
@@ -86,19 +86,19 @@ const MentionMenu = ({
   let body: React.ReactNode;
   if (!hasData && loading) {
     body = (
-      <p className="flex items-center gap-2 px-3 py-2 text-xs text-gray-500 dark:text-gray-400">
+      <p className="flex items-center gap-2 px-3 py-2 text-xs text-ui-ink-3">
         <Loader2 className="h-3.5 w-3.5 animate-spin" /> Searching…
       </p>
     );
   } else if (failed && !hasData) {
     body = (
-      <p className="px-3 py-2 text-xs text-gray-500 dark:text-gray-400">
+      <p className="px-3 py-2 text-xs text-ui-ink-3">
         Couldn't search right now — keep typing to send it as text.
       </p>
     );
   } else if (rows.length === 0) {
     body = (
-      <p className="px-3 py-2 text-xs text-gray-500 dark:text-gray-400">
+      <p className="px-3 py-2 text-xs text-ui-ink-3">
         {query.trim()
           ? `Nothing matches “${query.trim()}”.`
           : kind
@@ -127,8 +127,8 @@ const MentionMenu = ({
               onSelect(row);
             }}
             onMouseEnter={() => onHover(i)}
-            className={`flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-xs text-purple-700 transition-colors dark:text-purple-300 ${
-              active ? "bg-purple-50 dark:bg-purple-900/30" : ""
+            className={`flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-xs text-ui-accent-ink transition-colors ${
+              active ? "bg-ui-accent-soft" : ""
             }`}
           >
             <span className="w-4" />
@@ -144,7 +144,7 @@ const MentionMenu = ({
       return (
         <React.Fragment key={`${m.kind}-${m.id}`}>
           {showGroup && (
-            <p className="px-3 pb-0.5 pt-2 text-[11px] font-semibold text-gray-500 dark:text-gray-400">
+            <p className="px-3 pb-0.5 pt-2 text-[11px] font-semibold text-ui-ink-3">
               {meta.label}
             </p>
           )}
@@ -162,19 +162,19 @@ const MentionMenu = ({
             onMouseEnter={() => onHover(i)}
             title={m.name}
             className={`flex w-full items-center gap-2.5 px-3 py-1.5 text-left transition-colors ${
-              active && !disabled ? "bg-purple-50 dark:bg-purple-900/30" : ""
+              active && !disabled ? "bg-ui-accent-soft" : ""
             } ${disabled ? "cursor-default opacity-50" : "cursor-pointer"}`}
           >
-            <Icon className="h-4 w-4 shrink-0 text-purple-500" />
-            <span className="min-w-0 flex-1 truncate text-sm text-gray-900 dark:text-gray-100">
+            <Icon className="h-4 w-4 shrink-0 text-ui-accent" />
+            <span className="min-w-0 flex-1 truncate text-sm text-ui-ink">
               <Highlight name={m.name} query={query} />
             </span>
             {m.vault && (
-              <span className="max-w-[40%] shrink-0 truncate text-[11px] text-gray-500 dark:text-gray-400">
+              <span className="max-w-[40%] shrink-0 truncate text-[11px] text-ui-ink-3">
                 {m.vault}
               </span>
             )}
-            {added && <Check className="h-3.5 w-3.5 shrink-0 text-gray-400" />}
+            {added && <Check className="h-3.5 w-3.5 shrink-0 text-ui-ink-3" />}
           </button>
         </React.Fragment>
       );
@@ -186,9 +186,9 @@ const MentionMenu = ({
       data-mention-menu
       role="listbox"
       aria-label="Mention a workflow, script, server or credential"
-      className="absolute bottom-full left-2 right-2 z-50 mb-2 overflow-hidden rounded-xl border border-gray-200 bg-white shadow-lg dark:border-gray-700 dark:bg-[#1f1f1f] sm:right-auto sm:w-96"
+      className="absolute bottom-full left-2 right-2 z-50 mb-2 overflow-hidden rounded-xl border border-ui-line bg-ui-raised shadow-lg sm:right-auto sm:w-96"
     >
-      <div className="flex items-center gap-1 overflow-x-auto border-b border-gray-100 px-2 py-1.5 thin-scrollbar dark:border-gray-800">
+      <div className="flex items-center gap-1 overflow-x-auto border-b border-ui-line px-2 py-1.5 thin-scrollbar">
         {tabs.map((t) => (
           <button
             key={t.label}
@@ -199,20 +199,20 @@ const MentionMenu = ({
             }}
             className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
               kind === t.kind
-                ? "bg-purple-600 text-white"
-                : "text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-800"
+                ? "bg-ui-accent text-ui-on-accent"
+                : "text-ui-ink-2 hover:bg-ui-hover hover:text-ui-ink"
             }`}
           >
             {t.label}
           </button>
         ))}
         {loading && hasData && (
-          <Loader2 className="ml-auto h-3.5 w-3.5 shrink-0 animate-spin text-gray-400" />
+          <Loader2 className="ml-auto h-3.5 w-3.5 shrink-0 animate-spin text-ui-ink-3" />
         )}
       </div>
       <div className="max-h-72 overflow-y-auto py-1 thin-scrollbar">{body}</div>
       {(atCap || (kind && kindHasMore)) && (
-        <p className="border-t border-gray-100 px-3 py-1.5 text-[11px] text-gray-500 dark:border-gray-800 dark:text-gray-400">
+        <p className="border-t border-ui-line px-3 py-1.5 text-[11px] text-ui-ink-3">
           {atCap
             ? `Up to ${MAX_MENTIONS} mentions per message.`
             : `Showing the first ${PER_KIND_ONE} — keep typing to narrow.`}
@@ -240,7 +240,7 @@ export const MentionChip = ({
           ? `${MENTION_KIND_META[mention.kind].singular} in ${mention.vault}`
           : MENTION_KIND_META[mention.kind].singular
       }
-      className="inline-flex max-w-full items-center gap-1 rounded-md bg-sky-100 px-1.5 py-0.5 align-baseline text-[0.85em] font-medium text-sky-900 dark:bg-sky-900/40 dark:text-sky-100"
+      className="inline-flex max-w-full items-center gap-1 rounded-md bg-sky-100 px-1.5 py-0.5 align-baseline text-[0.92em] font-medium text-sky-900 dark:bg-sky-900/40 dark:text-sky-100"
     >
       <Icon className="h-3 w-3 shrink-0" />
       <span className="truncate">{mention.name}</span>

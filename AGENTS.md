@@ -820,10 +820,11 @@ REST surface mounted at `path('api/autobot/', include('autobot_api.urls'))`. All
 
 - `client/src/lib/api/autobot.ts` — thread / settings / llm-config / dashboard helpers + `streamMessage()` (manual fetch + SSE frame parsing, mirrors `WorkflowExecution::streamLogs` — `EventSource` can't carry the Bearer token).
 - Routes (in `App.tsx`, all under `<ProtectedRoute>`):
-  - `/ai/autobot` → thread list landing
-  - `/ai/autobot/:id` → chat surface (`Chat/Interface.tsx` + `Chat/ChatInput.tsx`)
-  - `/agent/dashboard` → **Agent Dashboard** (`pages/AutobotDashboard.tsx`): tabs "Autobot (web)" / "SageCode (terminal)", tab kept in `?tab=sagecode` so links can open it; Today / Last 7d / All-time + shared quota + model-usage chart via recharts. The old `/ai/autobot/dashboard` redirects here (query kept).
-  - `/ai/autobot/archived` → archived chats list (intentionally **NOT** in LeftNav; reached via "View archived chats" button on the dashboard)
+  - `/agent/autobot` → thread list landing
+  - `/agent/autobot/:id` → chat surface (`Chat/Interface.tsx` + `Chat/ChatInput.tsx`)
+  - `/agent/dashboard` → **Agent Dashboard** (`pages/AutobotDashboard.tsx`): tabs "Autobot (web)" / "SageCode (terminal)", tab kept in `?tab=sagecode` so links can open it; time-range picker (Today / 7d / 30d / All time), five tiles, today's messages, tools, modes and models (`components/AgentDashboard/*`, data from `/api/ai/dashboard/` + Django `/api/autobot/dashboard/activity/`).
+  - `/agent/autobot/archived` → archived chats list (intentionally **NOT** in LeftNav; reached via "Archived chats" on the dashboard)
+  - Old `/ai/autobot…` paths redirect (`LegacyAutobotRedirect`, rest of path + query kept); `/ai/autobot/dashboard` → `/agent/dashboard`. The browser path is unrelated to autobot's `/api/ai/*` API prefix.
 - LeftNav and the dashboard sidebar each have "Autobot" (chat) and "Agent Dashboard" (analytics); the chat header's chart icon and the main Dashboard's Autobot card also link to it.
 - `Chat/History.tsx` row menu: **active threads** → Rename / Archive / Delete; **archived threads** → Unarchive / Delete. Archived threads render a read-only banner with an inline Unarchive button and a disabled `ChatInput`.
 - `Dashboard/Banners.tsx::AutobotTodayCard` — compact quota tile on the main Autosage Dashboard. `AutobotBanner` (older invite card) is intentionally retained alongside it.

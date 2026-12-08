@@ -89,7 +89,7 @@ export const AutobotBanner = ({ className }: BannerProps) => {
       <CardContent className="mt-auto relative">
         <Button
           className="w-full bg-blue-600 hover:bg-blue-500 text-white"
-          onClick={() => navigate("/ai/autobot")}
+          onClick={() => navigate("/agent/autobot")}
         >
           Chat with Autobot
         </Button>

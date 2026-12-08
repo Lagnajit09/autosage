@@ -81,34 +81,34 @@ const fmtTime = (ms: number | null): string =>
   ms == null ? "—" : new Date(ms).toLocaleString();
 
 const SectionTitle = ({ children }: { children: React.ReactNode }) => (
-  <h4 className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">
+  <h4 className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-ui-ink-3">
     {children}
   </h4>
 );
 
 const DetailRow = ({ label, value }: { label: string; value: React.ReactNode }) => (
   <div className="flex items-baseline justify-between gap-4 py-1.5">
-    <span className="shrink-0 text-xs text-gray-500 dark:text-gray-400">{label}</span>
-    <span className="min-w-0 break-words text-right text-xs font-medium text-gray-800 dark:text-gray-200">
+    <span className="shrink-0 text-xs text-ui-ink-3">{label}</span>
+    <span className="min-w-0 break-words text-right text-xs font-medium text-ui-ink">
       {value}
     </span>
   </div>
 );
 
 const ErrorBanner = ({ message }: { message: string }) => (
-  <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800/60 dark:bg-red-950/40 dark:text-red-300">
-    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+  <div className="flex items-start gap-2 rounded-md border border-ui-bad/30 bg-ui-bad/10 px-3 py-2 text-xs text-ui-ink">
+    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ui-bad" />
     <span className="break-words">{message}</span>
   </div>
 );
 
 const NODE_STATUS_DOT: Record<string, string> = {
-  success: "bg-emerald-500",
-  failed: "bg-red-500",
-  error: "bg-red-500",
-  running: "bg-blue-500",
-  skipped: "bg-gray-400",
-  pending: "bg-gray-300 dark:bg-gray-600",
+  success: "bg-ui-ok",
+  failed: "bg-ui-bad",
+  error: "bg-ui-bad",
+  running: "bg-ui-accent",
+  skipped: "bg-ui-ink-3",
+  pending: "bg-ui-line-strong",
 };
 
 const NodeBreakdown = ({ snap }: { snap: RunSnapshot }) => {
@@ -121,7 +121,7 @@ const NodeBreakdown = ({ snap }: { snap: RunSnapshot }) => {
       {ordered.map((n) => (
         <div
           key={n.id || n.node_id}
-          className="rounded-lg border border-gray-200 bg-white px-3 py-2 dark:border-gray-800 dark:bg-gray-900/50"
+          className="rounded-md border border-ui-line bg-ui-panel px-3 py-2"
         >
           <div className="flex items-center gap-2">
             <span
@@ -130,20 +130,20 @@ const NodeBreakdown = ({ snap }: { snap: RunSnapshot }) => {
                 NODE_STATUS_DOT[n.status] || NODE_STATUS_DOT.pending,
               )}
             />
-            <span className="min-w-0 flex-1 truncate text-xs font-medium text-gray-800 dark:text-gray-200">
+            <span className="min-w-0 flex-1 truncate text-xs font-medium text-ui-ink">
               {n.node_label || n.node_id}
             </span>
-            <span className="text-[11px] capitalize text-gray-500 dark:text-gray-400">
+            <span className="text-[11px] capitalize text-ui-ink-3">
               {n.status}
             </span>
             {n.exit_code != null && (
-              <span className="font-mono text-[10px] text-gray-400">
+              <span className="font-mono text-xs text-ui-ink-3">
                 exit {n.exit_code}
               </span>
             )}
           </div>
           {n.error_message && (
-            <p className="mt-1 break-words pl-4 text-[11px] text-red-600 dark:text-red-400">
+            <p className="mt-1 break-words pl-4 text-[11px] text-ui-bad">
               {n.error_message}
             </p>
           )}
@@ -165,7 +165,7 @@ const WorkflowResponse = ({ snap, elapsed }: { snap: RunSnapshot; elapsed: numbe
         <SectionTitle>
           <Activity className="h-3.5 w-3.5" /> Summary
         </SectionTitle>
-        <div className="rounded-xl border border-gray-200 bg-white px-3 py-1 dark:border-gray-800 dark:bg-gray-900/50">
+        <div className="divide-y divide-ui-line rounded-lg border border-ui-line bg-ui-panel px-3 py-1">
           <DetailRow label="Status" value={<StatusPill status={snap.status} live={snap.live} />} />
           <DetailRow label="Started" value={fmtTime(snap.startedAtMs)} />
           <DetailRow label="Finished" value={fmtTime(snap.finishedAtMs)} />
@@ -217,7 +217,7 @@ const ScriptDetails = ({ snap, elapsed }: { snap: RunSnapshot; elapsed: number }
           <SectionTitle>
             <Activity className="h-3.5 w-3.5" /> Summary
           </SectionTitle>
-          <div className="rounded-xl border border-gray-200 bg-white px-3 py-1 dark:border-gray-800 dark:bg-gray-900/50">
+          <div className="divide-y divide-ui-line rounded-lg border border-ui-line bg-ui-panel px-3 py-1">
             <DetailRow label="Script" value={snap.name || "—"} />
             <DetailRow
               label="Server"
@@ -292,20 +292,20 @@ export const RunPanel = ({ activeRun }: RunPanelProps) => {
     snap?.name || (kind === "workflow" ? "Workflow run" : "Script run");
 
   return (
-    <div className="flex h-full flex-col bg-white dark:bg-gray-950">
+    <div className="flex h-full flex-col bg-ui-raised">
       {/* Header */}
-      <div className="flex shrink-0 items-start justify-between gap-3 border-b border-gray-200 px-4 py-3 dark:border-gray-800">
+      <div className="flex shrink-0 items-start justify-between gap-3 border-b border-ui-line px-4 py-3">
         <div className="flex min-w-0 items-start gap-2.5">
-          <div className="mt-0.5 rounded-lg bg-purple-50 p-1.5 text-purple-600 dark:bg-purple-900/30 dark:text-purple-400">
+          <div className="mt-0.5 rounded-md bg-ui-accent-soft p-1.5 text-ui-accent">
             <HeaderIcon className="h-4 w-4" />
           </div>
           <div className="min-w-0">
-            <h3 className="truncate text-sm font-semibold text-gray-900 dark:text-gray-100">
+            <h3 className="truncate text-sm font-semibold text-ui-ink">
               {title}
             </h3>
             <div className="mt-1 flex items-center gap-2">
               <StatusPill status={status} live={live} />
-              <span className="font-mono text-[11px] text-gray-400 dark:text-gray-500">
+              <span className="font-mono text-xs text-ui-ink-3">
                 #{runId.slice(0, 8)}
               </span>
               <ElapsedBadge seconds={elapsed} />
@@ -318,7 +318,7 @@ export const RunPanel = ({ activeRun }: RunPanelProps) => {
               type="button"
               onClick={() => void store.cancel(runId)}
               title="Cancel run"
-              className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-red-50 px-2 py-1 text-[11px] font-medium text-red-600 transition-colors hover:bg-red-100 dark:border-red-800/60 dark:bg-red-950/30 dark:text-red-400 dark:hover:bg-red-900/40"
+              className="inline-flex items-center gap-1 rounded-md border border-ui-bad/30 bg-ui-bad/10 px-2 py-1 text-[11px] font-medium text-ui-bad transition-colors hover:bg-ui-bad/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-bad/40"
             >
               <Square className="h-3 w-3" />
               Cancel
@@ -328,7 +328,7 @@ export const RunPanel = ({ activeRun }: RunPanelProps) => {
             type="button"
             onClick={closeRun}
             title="Close panel"
-            className="rounded-md p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-700 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-200"
+            className="rounded-md p-1.5 text-ui-ink-3 transition-colors hover:bg-ui-hover hover:text-ui-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
           >
             <X className="h-4 w-4" />
           </button>
@@ -341,12 +341,12 @@ export const RunPanel = ({ activeRun }: RunPanelProps) => {
         onValueChange={(v) => setTab(v as ActiveRun["tab"])}
         className="flex min-h-0 flex-1 flex-col"
       >
-        <div className="shrink-0 border-b border-gray-200 px-3 dark:border-gray-800">
+        <div className="shrink-0 border-b border-ui-line px-3">
           <TabsList className="h-11 gap-1 bg-transparent">
             {kind === "workflow" && (
               <TabsTrigger
                 value="graph"
-                className="rounded-md px-3 text-xs data-[state=active]:bg-gray-100 data-[state=active]:text-purple-600 dark:data-[state=active]:bg-gray-800 dark:data-[state=active]:text-purple-400"
+                className="rounded-md px-3 text-xs text-ui-ink-3 hover:text-ui-ink data-[state=active]:bg-ui-accent-soft data-[state=active]:text-ui-accent-ink data-[state=active]:shadow-none focus-visible:ring-2 focus-visible:ring-ui-accent/40 focus-visible:ring-offset-0"
               >
                 <Network className="mr-1.5 h-3.5 w-3.5" />
                 Graph
@@ -354,14 +354,14 @@ export const RunPanel = ({ activeRun }: RunPanelProps) => {
             )}
             <TabsTrigger
               value="logs"
-              className="rounded-md px-3 text-xs data-[state=active]:bg-gray-100 data-[state=active]:text-purple-600 dark:data-[state=active]:bg-gray-800 dark:data-[state=active]:text-purple-400"
+              className="rounded-md px-3 text-xs text-ui-ink-3 hover:text-ui-ink data-[state=active]:bg-ui-accent-soft data-[state=active]:text-ui-accent-ink data-[state=active]:shadow-none focus-visible:ring-2 focus-visible:ring-ui-accent/40 focus-visible:ring-offset-0"
             >
               <ScrollText className="mr-1.5 h-3.5 w-3.5" />
               Logs
             </TabsTrigger>
             <TabsTrigger
               value="response"
-              className="rounded-md px-3 text-xs data-[state=active]:bg-gray-100 data-[state=active]:text-purple-600 dark:data-[state=active]:bg-gray-800 dark:data-[state=active]:text-purple-400"
+              className="rounded-md px-3 text-xs text-ui-ink-3 hover:text-ui-ink data-[state=active]:bg-ui-accent-soft data-[state=active]:text-ui-accent-ink data-[state=active]:shadow-none focus-visible:ring-2 focus-visible:ring-ui-accent/40 focus-visible:ring-offset-0"
             >
               <Activity className="mr-1.5 h-3.5 w-3.5" />
               {kind === "workflow" ? "Response" : "Details"}
@@ -379,7 +379,7 @@ export const RunPanel = ({ activeRun }: RunPanelProps) => {
                   nodeDurations={snap.nodeDurations}
                 />
               ) : (
-                <div className="flex h-full items-center justify-center p-6 text-sm text-gray-500 dark:text-gray-400">
+                <div className="flex h-full items-center justify-center p-6 text-sm text-ui-ink-3">
                   Resolving workflow graph…
                 </div>
               )}

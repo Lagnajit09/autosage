@@ -93,7 +93,7 @@ export const AutobotInsights = ({
                     <Button
                       variant="outline"
                       size="sm"
-                      onClick={() => navigate("/ai/autobot")}
+                      onClick={() => navigate("/agent/autobot")}
                       className="dark:border-gray-700 dark:text-gray-300 dark:bg-gray-900 dark:hover:bg-gray-800"
                     >
                       Set up AI model
@@ -225,7 +225,7 @@ export const AutobotInsights = ({
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => navigate("/ai/autobot")}
+              onClick={() => navigate("/agent/autobot")}
               className="text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 dark:hover:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-900/20"
             >
               Open Autobot

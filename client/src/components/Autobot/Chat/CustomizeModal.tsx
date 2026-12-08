@@ -1,7 +1,9 @@
 /**
  * Customize modal — two tabs:
- *   • Personalization → maps 1:1 to `UserSettings`.
- *   • LLM Keys → CRUD for `LLMConfig` rows (BYO provider keys).
+ *   • Personalization → maps 1:1 to `UserSettings` (incl. the Summarizer
+ *     model).
+ *   • LLM Keys → CRUD for `LLMConfig` rows (BYO provider keys + optional
+ *     context window / max output, with Autobot's detected window as a hint).
  *
  * Settings + configs are fetched in parallel on open (not on app mount).
  */
@@ -19,6 +21,7 @@ import {
   DialogTitle,
   DialogFooter,
 } from "@/components/ui/dialog";
+import { DocsLink } from "@/components/DocsLink";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 import {
@@ -40,6 +43,11 @@ import {
   createLLMConfig,
   patchLLMConfig,
   deleteLLMConfig,
+  getModelLimits,
+  MAX_CONTEXT_WINDOW,
+  MIN_CONTEXT_WINDOW,
+  MIN_OUTPUT_TOKENS,
+  type ModelLimits,
   type UserSettings,
   type LLMConfig,
   type AutobotProvider,
@@ -68,7 +76,52 @@ const EMPTY_FORM: LLMConfigCreateBody = {
   api_version: "",
   base_url: "",
   system_instruction: "",
+  context_window: null,
+  max_output_tokens: null,
   is_default: false,
+};
+
+// "" → null (let Autobot decide); anything else → a whole number.
+const parseTokens = (raw: string): number | null => {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? Math.floor(n) : null;
+};
+
+const formatTokens = (n: number) => n.toLocaleString();
+
+// Client-side copy of the Django bounds, so a typo is caught before saving.
+const limitsError = (form: LLMConfigCreateBody): string | null => {
+  const contextWindow = form.context_window ?? null;
+  const output = form.max_output_tokens ?? null;
+  if (
+    contextWindow != null &&
+    (contextWindow < MIN_CONTEXT_WINDOW || contextWindow > MAX_CONTEXT_WINDOW)
+  ) {
+    return `Context window must be between ${formatTokens(MIN_CONTEXT_WINDOW)} and ${formatTokens(MAX_CONTEXT_WINDOW)} tokens.`;
+  }
+  if (output != null && output < MIN_OUTPUT_TOKENS) {
+    return `Max output must be at least ${formatTokens(MIN_OUTPUT_TOKENS)} tokens.`;
+  }
+  if (output != null && output > MAX_CONTEXT_WINDOW) {
+    return `Max output can't be more than ${formatTokens(MAX_CONTEXT_WINDOW)} tokens.`;
+  }
+  if (contextWindow != null && output != null && output > contextWindow) {
+    return "Max output can't be larger than the context window.";
+  }
+  return null;
+};
+
+// Where Autobot's own guess came from (summarizer.py::_resolve_context_window).
+const describeSource = (source: string): string => {
+  if (source === "override") return "set by the Autosage server";
+  if (source === "litellm") return "from LiteLLM's model list";
+  if (source === "table") return "from Autosage's model list";
+  if (source.startsWith("litellm-other-hosts")) {
+    return "a guess from the same model on other providers";
+  }
+  return "";
 };
 
 const PROVIDER_OPTIONS: { value: AutobotProvider; label: string }[] = [
@@ -109,6 +162,9 @@ const CustomizeModal = ({
   const [language, setLanguage] = useState<string>("en");
   const [customInstructions, setCustomInstructions] = useState<string>("");
   const [defaultLLMConfig, setDefaultLLMConfig] = useState<string | null>(null);
+  const [summarizerLLMConfig, setSummarizerLLMConfig] = useState<string | null>(
+    null,
+  );
 
   // ── LLM Keys state ───────────────────────────────────────────────
   const [configs, setConfigs] = useState<LLMConfig[]>([]);
@@ -140,6 +196,7 @@ const CustomizeModal = ({
         setLanguage(settings.language);
         setCustomInstructions(settings.custom_instructions);
         setDefaultLLMConfig(settings.default_llm_config);
+        setSummarizerLLMConfig(settings.summarizer_llm_config ?? null);
         setConfigs(configList);
         // Reset any open create/edit form when reopening the modal.
         setEditingId(null);
@@ -171,6 +228,7 @@ const CustomizeModal = ({
         language,
         custom_instructions: customInstructions,
         default_llm_config: defaultLLMConfig,
+        summarizer_llm_config: summarizerLLMConfig,
       });
       // Re-sync state from server truth (e.g. default_llm_config could
       // have been blanked if the referenced config was just deleted).
@@ -179,6 +237,7 @@ const CustomizeModal = ({
       setLanguage(updated.language);
       setCustomInstructions(updated.custom_instructions);
       setDefaultLLMConfig(updated.default_llm_config);
+      setSummarizerLLMConfig(updated.summarizer_llm_config ?? null);
       toast.success("Preferences saved.");
       onConfigsChanged?.();
       onOpenChange(false);
@@ -194,6 +253,7 @@ const CustomizeModal = ({
     language,
     customInstructions,
     defaultLLMConfig,
+    summarizerLLMConfig,
     getToken,
     onOpenChange,
     onConfigsChanged,
@@ -219,6 +279,8 @@ const CustomizeModal = ({
       api_version: config.api_version,
       base_url: config.base_url,
       system_instruction: config.system_instruction,
+      context_window: config.context_window ?? null,
+      max_output_tokens: config.max_output_tokens ?? null,
       is_default: config.is_default,
     });
     setShowApiKey(false);
@@ -245,6 +307,11 @@ const CustomizeModal = ({
       toast.error("API key is required for new configs.");
       return;
     }
+    const badLimits = limitsError(formData);
+    if (badLimits) {
+      toast.error(badLimits);
+      return;
+    }
 
     setSaving(true);
     try {
@@ -264,6 +331,9 @@ const CustomizeModal = ({
           api_version: formData.api_version,
           base_url: formData.base_url,
           system_instruction: formData.system_instruction,
+          // null clears a value, so Autobot goes back to detecting it.
+          context_window: formData.context_window ?? null,
+          max_output_tokens: formData.max_output_tokens ?? null,
           is_default: formData.is_default,
         };
         if (formData.api_key.trim()) patchBody.api_key = formData.api_key;
@@ -296,6 +366,8 @@ const CustomizeModal = ({
         // selection locally so the Save Preferences button doesn't try
         // to PATCH a stale FK.
         if (defaultLLMConfig === id) setDefaultLLMConfig(null);
+        // Django SET_NULLs the summarizer FK too; mirror it locally.
+        if (summarizerLLMConfig === id) setSummarizerLLMConfig(null);
         toast.success("Config deleted.");
         onConfigsChanged?.();
       } catch (err) {
@@ -306,32 +378,33 @@ const CustomizeModal = ({
         setDeletingId(null);
       }
     },
-    [getToken, defaultLLMConfig, onConfigsChanged],
+    [getToken, defaultLLMConfig, summarizerLLMConfig, onConfigsChanged],
   );
 
   // ── Render ───────────────────────────────────────────────────────
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[680px] bg-gray-50 dark:bg-[#171717] dark:border-gray-800 max-h-[90vh] overflow-y-auto">
+      <DialogContent className="sm:max-w-[680px] rounded-lg bg-ui-raised border-ui-line max-h-[90vh] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle className="dark:text-gray-200">Customize</DialogTitle>
-          <DialogDescription className="dark:text-gray-400">
-            Tune how Autobot responds and bring your own LLM provider keys.
+          <DialogTitle className="text-ui-ink">Customize</DialogTitle>
+          <DialogDescription className="text-ui-ink-3">
+            Tune how Autobot responds and bring your own LLM provider keys.{" "}
+            <DocsLink to="customizing" />
           </DialogDescription>
         </DialogHeader>
 
         {loading ? (
           <div className="flex items-center justify-center py-12">
-            <Loader2 className="h-6 w-6 animate-spin text-purple-500" />
+            <Loader2 className="h-6 w-6 animate-spin text-ui-accent" />
           </div>
         ) : (
           <Tabs defaultValue="personalization" className="mt-2">
-            <TabsList className="grid w-full grid-cols-2 dark:bg-gray-800">
+            <TabsList className="grid w-full grid-cols-2 bg-ui-sunken">
               <TabsTrigger value="personalization">Personalization</TabsTrigger>
               <TabsTrigger value="llm-keys">
                 LLM Keys
                 {configs.length > 0 && (
-                  <span className="ml-2 rounded-full bg-purple-500/20 px-1.5 text-xs">
+                  <span className="ml-2 rounded-full bg-ui-accent-soft px-1.5 text-xs text-ui-accent-ink">
                     {configs.length}
                   </span>
                 )}
@@ -345,10 +418,10 @@ const CustomizeModal = ({
                   value={tone}
                   onValueChange={(v) => setTone(v as AutobotTone)}
                 >
-                  <SelectTrigger className="dark:bg-gray-800 dark:border-gray-700 dark:text-gray-200">
+                  <SelectTrigger className="bg-ui-sunken border-ui-line text-ui-ink placeholder:text-ui-ink-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40">
                     <SelectValue />
                   </SelectTrigger>
-                  <SelectContent className="dark:bg-gray-800 dark:border-gray-700 dark:text-gray-200">
+                  <SelectContent className="bg-ui-raised border-ui-line text-ui-ink">
                     <SelectItem value="concise">Concise</SelectItem>
                     <SelectItem value="balanced">Balanced</SelectItem>
                     <SelectItem value="detailed">Detailed</SelectItem>
@@ -361,10 +434,10 @@ const CustomizeModal = ({
                   value={expertise}
                   onValueChange={(v) => setExpertise(v as AutobotExpertise)}
                 >
-                  <SelectTrigger className="dark:bg-gray-800 dark:border-gray-700 dark:text-gray-200">
+                  <SelectTrigger className="bg-ui-sunken border-ui-line text-ui-ink placeholder:text-ui-ink-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40">
                     <SelectValue />
                   </SelectTrigger>
-                  <SelectContent className="dark:bg-gray-800 dark:border-gray-700 dark:text-gray-200">
+                  <SelectContent className="bg-ui-raised border-ui-line text-ui-ink">
                     <SelectItem value="beginner">Beginner</SelectItem>
                     <SelectItem value="intermediate">Intermediate</SelectItem>
                     <SelectItem value="expert">Expert</SelectItem>
@@ -378,7 +451,7 @@ const CustomizeModal = ({
                   onChange={(e) => setLanguage(e.target.value)}
                   placeholder="en"
                   maxLength={16}
-                  className="dark:bg-gray-800 dark:border-gray-700 dark:text-gray-200"
+                  className="bg-ui-sunken border-ui-line text-ui-ink placeholder:text-ui-ink-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
                 />
               </FieldRow>
 
@@ -389,17 +462,17 @@ const CustomizeModal = ({
                     setDefaultLLMConfig(v === "__none__" ? null : v)
                   }
                 >
-                  <SelectTrigger className="dark:bg-gray-800 dark:border-gray-700 dark:text-gray-200">
+                  <SelectTrigger className="bg-ui-sunken border-ui-line text-ui-ink placeholder:text-ui-ink-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40">
                     <SelectValue />
                   </SelectTrigger>
-                  <SelectContent className="dark:bg-gray-800 dark:border-gray-700 dark:text-gray-200">
+                  <SelectContent className="bg-ui-raised border-ui-line text-ui-ink">
                     <SelectItem value="__none__">
                       Default LLM Models (free)
                     </SelectItem>
                     {configs.map((c) => (
                       <SelectItem key={c.id} value={c.id}>
                         {c.name}
-                        <span className="ml-2 text-xs text-gray-500">
+                        <span className="ml-2 text-xs text-ui-ink-3">
                           ({c.provider})
                         </span>
                       </SelectItem>
@@ -408,14 +481,51 @@ const CustomizeModal = ({
                 </Select>
               </FieldRow>
 
+              <FieldRow label="Summarizer Model" align="start">
+                <div>
+                  <Select
+                    value={summarizerLLMConfig ?? "__auto__"}
+                    onValueChange={(v) =>
+                      setSummarizerLLMConfig(v === "__auto__" ? null : v)
+                    }
+                  >
+                    <SelectTrigger className="bg-ui-sunken border-ui-line text-ui-ink placeholder:text-ui-ink-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent className="bg-ui-raised border-ui-line text-ui-ink">
+                      <SelectItem value="__auto__">Automatic</SelectItem>
+                      {configs.map((c) => (
+                        <SelectItem key={c.id} value={c.id}>
+                          {c.name}
+                          <span className="ml-2 text-xs text-ui-ink-3">
+                            ({c.provider})
+                          </span>
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <p className="mt-1 text-[11px] leading-snug text-ui-ink-3">
+                    In long chats, older messages are condensed into a
+                    summary. Automatic uses a free model on free chats and
+                    your own model on chats that use one. A personal model
+                    here is used for every summary.{" "}
+                    <DocsLink to="summaries">How summaries work</DocsLink>
+                  </p>
+                </div>
+              </FieldRow>
+
               <FieldRow label="Custom Instructions" align="start">
                 <Textarea
                   value={customInstructions}
                   onChange={(e) => setCustomInstructions(e.target.value)}
                   placeholder="Anything Autobot should always know — your tech stack, preferences, response style…"
                   maxLength={4000}
-                  className="dark:bg-gray-800 dark:border-gray-700 dark:text-gray-200 min-h-[100px]"
+                  className="bg-ui-sunken border-ui-line text-ui-ink placeholder:text-ui-ink-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40 min-h-[100px]"
                 />
+                <p className="mt-1 text-[11px] leading-snug text-ui-ink-3">
+                  Added to every chat, on top of Autobot's own instructions.{" "}
+                  <DocsLink to="customInstructions">Examples</DocsLink>
+                </p>
               </FieldRow>
             </TabsContent>
 
@@ -427,8 +537,8 @@ const CustomizeModal = ({
                * per-thread overrides interact. The Model picker on the
                * chat input is where per-thread choice happens. */}
               {editingId === null && (
-                <div className="mb-4 rounded-md border border-blue-200 bg-blue-50/60 p-3 text-xs leading-relaxed text-blue-900 dark:border-blue-900/50 dark:bg-blue-950/30 dark:text-blue-200">
-                  <p className="font-semibold mb-1">
+                <div className="mb-4 rounded-lg border border-ui-line bg-ui-sunken p-3 text-xs leading-relaxed text-ui-ink-2">
+                  <p className="font-semibold mb-1 text-ui-ink">
                     How personal LLM keys work
                   </p>
                   <p>
@@ -439,7 +549,8 @@ const CustomizeModal = ({
                     can override the model on a per-chat basis with the
                     picker above the message input — and tweak the system
                     prompt for a single chat from{" "}
-                    <em>Thread settings</em> in the chat header.
+                    <em>Thread settings</em> in the chat header.{" "}
+                    <DocsLink to="personalModels">Personal models guide</DocsLink>
                   </p>
                 </div>
               )}
@@ -475,14 +586,14 @@ const CustomizeModal = ({
               variant="outline"
               onClick={() => onOpenChange(false)}
               disabled={saving}
-              className="dark:bg-transparent dark:text-gray-300 dark:hover:bg-gray-800 dark:border-gray-700"
+              className="border-ui-line bg-transparent text-ui-ink-2 hover:bg-ui-hover hover:text-ui-ink"
             >
               Cancel
             </Button>
             <Button
               onClick={handleSaveSettings}
               disabled={saving}
-              className="bg-black text-white hover:bg-gray-800 dark:bg-white dark:text-black dark:hover:bg-gray-200"
+              className="bg-ui-ink text-ui-canvas hover:bg-ui-ink/90"
             >
               {saving ? (
                 <>
@@ -514,7 +625,7 @@ const FieldRow = ({ label, align = "center", children }: FieldRowProps) => (
       align === "start" ? "items-start" : "items-center"
     }`}
   >
-    <Label className="text-right dark:text-gray-300">{label}</Label>
+    <Label className="text-right text-ui-ink-2">{label}</Label>
     <div className="col-span-3">{children}</div>
   </div>
 );
@@ -536,13 +647,13 @@ const ConfigList = ({
 }: ConfigListProps) => (
   <div className="space-y-3">
     <div className="flex items-center justify-between">
-      <p className="text-sm text-gray-600 dark:text-gray-400">
+      <p className="text-sm text-ui-ink-2">
         Your personal LLM provider keys. Encrypted at rest.
       </p>
       <Button
         onClick={onCreate}
         size="sm"
-        className="bg-purple-600 hover:bg-purple-700 text-white"
+        className="bg-ui-accent text-ui-on-accent hover:bg-ui-accent/90 focus-visible:ring-2 focus-visible:ring-ui-accent/40"
       >
         <Plus className="mr-1 h-4 w-4" />
         Add new
@@ -550,7 +661,7 @@ const ConfigList = ({
     </div>
 
     {configs.length === 0 ? (
-      <div className="rounded-md border border-dashed border-gray-300 dark:border-gray-700 p-8 text-center text-sm text-gray-500 dark:text-gray-400">
+      <div className="rounded-lg border border-dashed border-ui-line-strong p-8 text-center text-sm text-ui-ink-3">
         No personal keys yet. Add one to use your own Gemini, Groq,
         OpenRouter, OpenAI, or Anthropic account.
       </div>
@@ -559,19 +670,25 @@ const ConfigList = ({
         {configs.map((c) => (
           <li
             key={c.id}
-            className="flex items-center justify-between rounded-md border border-gray-200 bg-white p-3 dark:border-gray-700 dark:bg-gray-800/40"
+            className="flex items-center justify-between rounded-lg border border-ui-line bg-ui-panel p-3"
           >
             <div className="min-w-0 flex-1">
-              <p className="font-medium text-sm dark:text-gray-200">
+              <p className="font-medium text-sm text-ui-ink">
                 {c.name}
                 {c.is_default && (
-                  <span className="ml-2 rounded-full bg-purple-100 dark:bg-purple-900/50 px-2 py-0.5 text-[10px] font-semibold uppercase text-purple-700 dark:text-purple-300">
+                  <span className="ml-2 rounded-full bg-ui-accent-soft px-2 py-0.5 text-[10px] font-semibold uppercase text-ui-accent-ink">
                     Default
                   </span>
                 )}
               </p>
-              <p className="text-xs text-gray-500 dark:text-gray-400 truncate">
+              <p className="text-xs text-ui-ink-3 truncate">
                 {c.provider} · {c.model_name}
+                {c.context_window
+                  ? ` · ${formatTokens(c.context_window)} context`
+                  : ""}
+                {c.max_output_tokens
+                  ? ` · ${formatTokens(c.max_output_tokens)} max output`
+                  : ""}
               </p>
             </div>
             <div className="flex items-center gap-1 ml-2 shrink-0">
@@ -579,7 +696,7 @@ const ConfigList = ({
                 variant="ghost"
                 size="icon"
                 onClick={() => onEdit(c)}
-                className="h-8 w-8 text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-100"
+                className="h-8 w-8 rounded-md text-ui-ink-3 hover:bg-ui-hover hover:text-ui-ink"
               >
                 <Pencil className="h-4 w-4" />
               </Button>
@@ -588,7 +705,7 @@ const ConfigList = ({
                 size="icon"
                 onClick={() => onDelete(c.id)}
                 disabled={deletingId === c.id}
-                className="h-8 w-8 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/30"
+                className="h-8 w-8 rounded-md text-ui-bad hover:bg-ui-bad/10 hover:text-ui-bad"
               >
                 {deletingId === c.id ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
@@ -603,6 +720,46 @@ const ConfigList = ({
     )}
   </div>
 );
+
+// What Autobot would assume for this provider + model when the field is left
+// blank. Debounced while typing; a failed lookup just hides the hint.
+const DETECT_DEBOUNCE_MS = 400;
+
+const useDetectedLimits = (
+  provider: string,
+  modelName: string,
+): ModelLimits | null => {
+  const { getToken } = useAuth();
+  const [limits, setLimits] = useState<ModelLimits | null>(null);
+  useEffect(() => {
+    const model = modelName.trim();
+    setLimits(null);
+    if (!model) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const token = await getToken();
+          if (!token || controller.signal.aborted) return;
+          const found = await getModelLimits(
+            token,
+            provider,
+            model,
+            controller.signal,
+          );
+          if (!controller.signal.aborted) setLimits(found);
+        } catch {
+          /* hint only — older Autobot (404), throttled, or aborted */
+        }
+      })();
+    }, DETECT_DEBOUNCE_MS);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [provider, modelName, getToken]);
+  return limits;
+};
 
 interface ConfigFormProps {
   isNew: boolean;
@@ -637,10 +794,12 @@ const ConfigForm = ({
   const isAzure = formData.provider === "azure_openai";
   const isCustomOrOpenRouter =
     formData.provider === "custom" || formData.provider === "openrouter";
+  const detected = useDetectedLimits(formData.provider, formData.model_name);
+  const sourceText = detected ? describeSource(detected.source) : "";
 
   return (
     <div className="space-y-4">
-      <h3 className="text-lg font-semibold dark:text-gray-200">
+      <h3 className="text-lg font-semibold text-ui-ink">
         {isNew ? "Add LLM Config" : "Edit LLM Config"}
       </h3>
 
@@ -650,7 +809,7 @@ const ConfigForm = ({
           onChange={(e) => updateField("name", e.target.value)}
           placeholder="My Groq key"
           maxLength={255}
-          className="dark:bg-gray-800 dark:border-gray-700 dark:text-gray-200"
+          className="bg-ui-sunken border-ui-line text-ui-ink placeholder:text-ui-ink-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
         />
       </FieldRow>
 
@@ -659,10 +818,10 @@ const ConfigForm = ({
           value={formData.provider}
           onValueChange={(v) => updateField("provider", v as AutobotProvider)}
         >
-          <SelectTrigger className="dark:bg-gray-800 dark:border-gray-700 dark:text-gray-200">
+          <SelectTrigger className="bg-ui-sunken border-ui-line text-ui-ink placeholder:text-ui-ink-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40">
             <SelectValue />
           </SelectTrigger>
-          <SelectContent className="dark:bg-gray-800 dark:border-gray-700 dark:text-gray-200">
+          <SelectContent className="bg-ui-raised border-ui-line text-ui-ink">
             {PROVIDER_OPTIONS.map((opt) => (
               <SelectItem key={opt.value} value={opt.value}>
                 {opt.label}
@@ -679,10 +838,11 @@ const ConfigForm = ({
             onChange={(e) => updateField("model_name", e.target.value)}
             placeholder={MODEL_HINTS[formData.provider]}
             maxLength={255}
-            className="dark:bg-gray-800 dark:border-gray-700 dark:text-gray-200"
+            className="bg-ui-sunken border-ui-line text-ui-ink placeholder:text-ui-ink-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
           />
-          <p className="mt-1 text-[11px] text-gray-500 dark:text-gray-400">
-            {MODEL_HINTS[formData.provider]}
+          <p className="mt-1 text-[11px] text-ui-ink-3">
+            {MODEL_HINTS[formData.provider]}{" "}
+            <DocsLink to="modelIds">Model ids by provider</DocsLink>
           </p>
         </div>
       </FieldRow>
@@ -695,13 +855,13 @@ const ConfigForm = ({
             onChange={(e) => updateField("api_key", e.target.value)}
             placeholder={isNew ? "Required" : "Leave blank to keep existing"}
             maxLength={1024}
-            className="pr-9 dark:bg-gray-800 dark:border-gray-700 dark:text-gray-200"
+            className="pr-9 bg-ui-sunken border-ui-line text-ui-ink placeholder:text-ui-ink-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
             autoComplete="off"
           />
           <button
             type="button"
             onClick={() => setShowApiKey(!showApiKey)}
-            className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
+            className="absolute right-2 top-1/2 -translate-y-1/2 rounded text-ui-ink-3 hover:text-ui-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
             aria-label={showApiKey ? "Hide key" : "Show key"}
           >
             {showApiKey ? (
@@ -720,7 +880,7 @@ const ConfigForm = ({
             onChange={(e) => updateField("api_version", e.target.value)}
             placeholder="e.g. 2024-08-01-preview"
             maxLength={64}
-            className="dark:bg-gray-800 dark:border-gray-700 dark:text-gray-200"
+            className="bg-ui-sunken border-ui-line text-ui-ink placeholder:text-ui-ink-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
           />
         </FieldRow>
       )}
@@ -732,17 +892,69 @@ const ConfigForm = ({
             onChange={(e) => updateField("base_url", e.target.value)}
             placeholder="https://api.example.com/v1"
             maxLength={512}
-            className="dark:bg-gray-800 dark:border-gray-700 dark:text-gray-200"
+            className="bg-ui-sunken border-ui-line text-ui-ink placeholder:text-ui-ink-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
           />
         </FieldRow>
       )}
+
+      <FieldRow label="Context Window" align="start">
+        <div>
+          <Input
+            type="number"
+            inputMode="numeric"
+            min={MIN_CONTEXT_WINDOW}
+            max={MAX_CONTEXT_WINDOW}
+            step={1}
+            value={formData.context_window ?? ""}
+            onChange={(e) =>
+              updateField("context_window", parseTokens(e.target.value))
+            }
+            placeholder={
+              detected
+                ? `Detected: ${formatTokens(detected.context_window)}`
+                : "Optional — tokens the model accepts"
+            }
+            className="bg-ui-sunken border-ui-line text-ui-ink placeholder:text-ui-ink-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
+          />
+          <p className="mt-1 text-[11px] leading-snug text-ui-ink-3">
+            {detected == null
+              ? "Leave blank and Autobot works it out from the model name."
+              : sourceText
+                ? `Autobot would use ${formatTokens(detected.context_window)} tokens (${sourceText}). Leave blank to use that, or set your model's real limit.`
+                : `Autobot doesn't recognise this model, so it would assume ${formatTokens(detected.context_window)} tokens. Set the real limit if you know it.`}{" "}
+            <DocsLink to="modelLimits" />
+          </p>
+        </div>
+      </FieldRow>
+
+      <FieldRow label="Max Output" align="start">
+        <div>
+          <Input
+            type="number"
+            inputMode="numeric"
+            min={MIN_OUTPUT_TOKENS}
+            step={1}
+            value={formData.max_output_tokens ?? ""}
+            onChange={(e) =>
+              updateField("max_output_tokens", parseTokens(e.target.value))
+            }
+            placeholder="Optional — provider default"
+            className="bg-ui-sunken border-ui-line text-ui-ink placeholder:text-ui-ink-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
+          />
+          <p className="mt-1 text-[11px] leading-snug text-ui-ink-3">
+            The longest reply this model may write. Autobot sends it as the
+            reply limit and keeps that much of the window free.{" "}
+            <DocsLink to="modelLimits" />
+          </p>
+        </div>
+      </FieldRow>
 
       <FieldRow label="System Instruction" align="start">
         <Textarea
           value={formData.system_instruction}
           onChange={(e) => updateField("system_instruction", e.target.value)}
           placeholder="Optional — extra system prompt scoped to this config"
-          className="dark:bg-gray-800 dark:border-gray-700 dark:text-gray-200 min-h-[80px]"
+          className="bg-ui-sunken border-ui-line text-ui-ink placeholder:text-ui-ink-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40 min-h-[80px]"
         />
       </FieldRow>
 
@@ -758,14 +970,14 @@ const ConfigForm = ({
           variant="outline"
           onClick={onCancel}
           disabled={saving}
-          className="dark:bg-transparent dark:text-gray-300 dark:hover:bg-gray-800 dark:border-gray-700"
+          className="border-ui-line bg-transparent text-ui-ink-2 hover:bg-ui-hover hover:text-ui-ink"
         >
           Cancel
         </Button>
         <Button
           onClick={onSave}
           disabled={saving}
-          className="bg-black text-white hover:bg-gray-800 dark:bg-white dark:text-black dark:hover:bg-gray-200"
+          className="bg-ui-ink text-ui-canvas hover:bg-ui-ink/90"
         >
           {saving ? (
             <>

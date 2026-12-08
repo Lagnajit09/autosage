@@ -25,29 +25,31 @@ export const CodeBlock = ({
     }
   };
 
-  const surfaceBg = isDark ? "#171923" : "#f3f4f6";
-  const surfaceText = isDark ? "#e2e8f0" : "#1f2937";
+  // Token-backed so the code well follows the theme (the Prism theme above
+  // still switches on isDark for token colours).
+  const surfaceBg = "rgb(var(--ui-sunken))";
+  const surfaceText = "rgb(var(--ui-ink))";
 
   return (
     <div
-      className="relative w-full my-4 border-2 border-gray-200 dark:border-gray-700 rounded-lg overflow-hidden thin-scrollbar"
+      className="relative w-full my-4 border border-ui-line rounded-lg overflow-hidden thin-scrollbar bg-ui-sunken"
       style={{ backgroundColor: surfaceBg }}
     >
       {/* Header strip: language label (left) + copy button (right). Stays
        * compact and matches the body bg so it reads as one surface. */}
-      <div className="flex items-center justify-between px-3 py-1.5">
-        <span className="text-[11px] font-mono uppercase tracking-wide text-gray-500 dark:text-gray-400 select-none">
+      <div className="flex items-center justify-between px-3 py-1.5 border-b border-ui-line">
+        <span className="text-[11px] font-mono uppercase tracking-wide text-ui-ink-3 select-none">
           {language || "code"}
         </span>
         <button
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium text-gray-600 dark:text-gray-300 hover:bg-gray-200/60 dark:hover:bg-gray-700/60 transition-colors"
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium text-ui-ink-2 hover:bg-ui-hover hover:text-ui-ink transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
           aria-label={copied ? "Copied" : "Copy code"}
         >
           {copied ? (
             <>
-              <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-              <span className="text-emerald-600 dark:text-emerald-400">
+              <Check className="w-3.5 h-3.5 text-ui-ok" />
+              <span className="text-ui-ok">
                 Copied
               </span>
             </>

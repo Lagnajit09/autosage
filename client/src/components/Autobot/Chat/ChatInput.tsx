@@ -1,4 +1,4 @@
-import { Send } from "lucide-react";
+import { ListCollapse, Loader2, Send } from "lucide-react";
 import React, { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -58,6 +58,9 @@ type Props = {
   /** Prefill the composer without sending. Bump `nonce` to re-apply the same
    * text (e.g. clicking a history row twice). */
   seed?: { text: string; nonce: number };
+  /** "Summarize earlier messages" — the button shows only when set. */
+  onSummarize?: () => void;
+  summarizing?: boolean;
 };
 
 /** Shared by the textarea and its coloured backdrop — they must match. */
@@ -92,6 +95,8 @@ const ChatInput = ({
   onModeChange,
   executionEnabled = false,
   seed,
+  onSummarize,
+  summarizing = false,
 }: Props) => {
   const { id } = useParams();
   const { isLoading } = useLoading();
@@ -541,7 +546,7 @@ const ChatInput = ({
           }}
           className="flex px-2"
         >
-          <div className="w-full flex flex-col justify-between bg-gray-100 dark:bg-[#272727] rounded-2xl border border-gray-300 dark:border-transparent px-2 py-2 shadow-md">
+          <div className="w-full flex flex-col justify-between bg-ui-panel rounded-2xl border border-ui-line px-2 py-2 shadow-sm transition-colors focus-within:border-ui-line-strong">
             {mentions.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 px-2 pt-1">
                 {mentions.map((m) => (
@@ -563,7 +568,7 @@ const ChatInput = ({
               <div
                 ref={backdropRef}
                 aria-hidden
-                className={`pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words px-2 py-2 thin-scrollbar text-gray-900 dark:text-gray-100 ${
+                className={`pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words px-2 py-2 thin-scrollbar text-ui-ink ${
                   isDisabled ? "opacity-60" : ""
                 }`}
                 style={COMPOSER_TEXT_STYLE}
@@ -586,7 +591,7 @@ const ChatInput = ({
               </div>
               <Textarea
                 placeholder={placeholder ?? MODE_PLACEHOLDERS[mode]}
-                className="relative resize-none border-0 focus-visible:ring-0 focus-visible:ring-offset-0 px-2 py-2 bg-transparent shadow-none thin-scrollbar text-transparent caret-gray-900 dark:caret-gray-100 placeholder:text-gray-500 dark:placeholder:text-gray-400 disabled:opacity-60"
+                className="relative resize-none border-0 focus-visible:ring-0 focus-visible:ring-offset-0 px-2 py-2 bg-transparent shadow-none thin-scrollbar text-transparent caret-ui-ink placeholder:text-ui-ink-3 disabled:opacity-60"
                 rows={2}
                 ref={textareaRef}
                 value={inputValue}
@@ -614,6 +619,31 @@ const ChatInput = ({
                   disabled={isDisabled}
                   executionEnabled={executionEnabled}
                 />
+                {onSummarize && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        type="button"
+                        // Keep focus (and the caret) in the textarea.
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={onSummarize}
+                        disabled={isDisabled || summarizing}
+                        aria-label="Summarize earlier messages"
+                        aria-busy={summarizing}
+                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-ui-line text-ui-ink-2 transition-colors hover:bg-ui-hover hover:text-ui-ink disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
+                      >
+                        {summarizing ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <ListCollapse className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      <p>{summarizing ? "Summarizing…" : "Summarize earlier messages"}</p>
+                    </TooltipContent>
+                  </Tooltip>
+                )}
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <button
@@ -627,8 +657,8 @@ const ChatInput = ({
                       aria-pressed={menuOpen}
                       className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border font-mono text-sm leading-none transition-colors disabled:opacity-40 ${
                         menuOpen
-                          ? "border-purple-500 bg-purple-100 text-purple-700 dark:border-purple-400 dark:bg-purple-900/40 dark:text-purple-200"
-                          : "border-gray-300 text-gray-600 hover:bg-gray-200 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-700"
+                          ? "border-ui-accent/50 bg-ui-accent-soft text-ui-accent-ink"
+                          : "border-ui-line text-ui-ink-2 hover:bg-ui-hover hover:text-ui-ink"
                       }`}
                     >
                       /
@@ -653,7 +683,7 @@ const ChatInput = ({
                       }}
                       type="submit"
                       disabled={isDisabled || !inputValue.trim()}
-                      className="p-2 rounded-full bg-transparent hover:bg-blue-100 dark:hover:bg-blue-900 text-blue-500 dark:text-blue-400 disabled:opacity-40 disabled:hover:bg-transparent"
+                      className="h-8 w-8 p-0 rounded-full bg-ui-accent text-ui-on-accent hover:bg-ui-accent/90 disabled:bg-ui-sunken disabled:text-ui-ink-3 disabled:opacity-100 disabled:hover:bg-ui-sunken"
                     >
                       <Send size={18} />
                     </Button>

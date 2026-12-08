@@ -17,6 +17,8 @@ import { useMemo, useState } from "react";
 import { useAuth } from "@clerk/clerk-react";
 import { Loader2, ShieldCheck, X } from "lucide-react";
 
+import { DocsLink } from "@/components/DocsLink";
+
 import { useRunPanel } from "./RunPanelProvider";
 import { OutputRefChip, ParamInput, SecretField } from "./RunFields";
 import { fulfillRunIntent } from "./intents";
@@ -102,23 +104,24 @@ export const SecretForm = ({ pending, onClose }: SecretFormProps) => {
   const hasParams = pending.params.length > 0;
 
   return (
-    <div className="mx-2 overflow-hidden rounded-2xl border border-gray-300 bg-white shadow-md dark:border-gray-700 dark:bg-[#272727]">
+    <div className="mx-2 overflow-hidden rounded-xl border border-ui-line-strong bg-ui-raised shadow-lg">
       {/* Header */}
-      <div className="flex items-center gap-2 border-b border-gray-200 px-4 py-2.5 dark:border-gray-700/70">
-        <ShieldCheck className="h-4 w-4 shrink-0 text-purple-500" />
+      <div className="flex items-center gap-2 border-b border-ui-line px-4 py-2.5">
+        <ShieldCheck className="h-4 w-4 shrink-0 text-ui-accent" />
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-semibold text-gray-900 dark:text-gray-100">
+          <p className="truncate text-sm font-semibold text-ui-ink">
             Confirm &amp; run · {pending.workflowName}
           </p>
-          <p className="truncate text-[11px] text-gray-500 dark:text-gray-400">
-            Values are sent securely to the server — never through chat.
+          <p className="text-[11px] text-ui-ink-3">
+            Values are sent securely to the server — never through chat.{" "}
+            <DocsLink to="secureSecret">How it works</DocsLink>
           </p>
         </div>
         <button
           type="button"
           onClick={onClose}
           aria-label="Cancel"
-          className="shrink-0 rounded-md p-1 text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-600 dark:hover:bg-gray-800 dark:hover:text-gray-200"
+          className="shrink-0 rounded-md p-1 text-ui-ink-3 transition-colors hover:bg-ui-hover hover:text-ui-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
         >
           <X className="h-4 w-4" />
         </button>
@@ -127,7 +130,7 @@ export const SecretForm = ({ pending, onClose }: SecretFormProps) => {
       {/* Params */}
       <div className="max-h-[40vh] space-y-2 overflow-y-auto px-4 py-3 thin-scrollbar">
         {!hasParams && (
-          <p className="text-xs text-gray-500 dark:text-gray-400">
+          <p className="text-xs text-ui-ink-3">
             No parameters to confirm — press “Run securely” to start.
           </p>
         )}
@@ -162,14 +165,14 @@ export const SecretForm = ({ pending, onClose }: SecretFormProps) => {
       </div>
 
       {/* Footer */}
-      <div className="space-y-2 border-t border-gray-200 px-4 py-2.5 dark:border-gray-700/70">
+      <div className="space-y-2 border-t border-ui-line px-4 py-2.5">
         {error && (
-          <p className="text-[11px] leading-snug text-red-600 dark:text-red-400">
+          <p className="text-[11px] leading-snug text-ui-bad">
             {error}
           </p>
         )}
         <div className="flex items-center justify-between gap-2">
-          <p className="min-w-0 truncate text-[11px] text-gray-400 dark:text-gray-500">
+          <p className="min-w-0 truncate text-[11px] text-ui-ink-3">
             {missingRequired.length > 0
               ? `${missingRequired.length} required value${missingRequired.length === 1 ? "" : "s"} left`
               : "This request expires in a few minutes."}
@@ -179,7 +182,7 @@ export const SecretForm = ({ pending, onClose }: SecretFormProps) => {
               type="button"
               onClick={onClose}
               disabled={submitting}
-              className="rounded-lg px-3 py-1.5 text-xs font-medium text-gray-600 transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-gray-300 dark:hover:bg-gray-800"
+              className="rounded-md px-3 py-1.5 text-xs font-medium text-ui-ink-2 transition-colors hover:bg-ui-hover hover:text-ui-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40 disabled:opacity-50"
             >
               Cancel
             </button>
@@ -187,7 +190,7 @@ export const SecretForm = ({ pending, onClose }: SecretFormProps) => {
               type="button"
               onClick={() => void handleSubmit()}
               disabled={!canSubmit}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-purple-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-purple-700 disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-md bg-ui-accent px-3.5 py-1.5 text-xs font-semibold text-ui-on-accent transition-colors hover:bg-ui-accent/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40 focus-visible:ring-offset-1 focus-visible:ring-offset-ui-raised disabled:cursor-not-allowed disabled:opacity-50"
             >
               {submitting ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />

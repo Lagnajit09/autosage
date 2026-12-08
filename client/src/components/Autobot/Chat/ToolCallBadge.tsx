@@ -48,10 +48,10 @@ export const ToolCallBadge = ({
     status === "running" ? Loader2 : isError ? XCircle : CheckCircle2;
   const iconClass =
     status === "running"
-      ? "h-3.5 w-3.5 text-blue-500 animate-spin"
+      ? "h-3.5 w-3.5 text-ui-accent animate-spin"
       : isError
-        ? "h-3.5 w-3.5 text-red-500"
-        : "h-3.5 w-3.5 text-emerald-500";
+        ? "h-3.5 w-3.5 text-ui-bad"
+        : "h-3.5 w-3.5 text-ui-ok";
 
   const label = humanLabel(name);
   const labelText =
@@ -67,11 +67,17 @@ export const ToolCallBadge = ({
         type="button"
         onClick={() => status !== "running" && setExpanded((p) => !p)}
         disabled={status === "running"}
-        className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+        className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40 ${
           isError
-            ? "border-red-300 bg-red-50 text-red-700 dark:border-red-800/60 dark:bg-red-950/30 dark:text-red-300"
-            : "border-gray-300 bg-gray-100 text-gray-800 dark:border-gray-700 dark:bg-gray-800/60 dark:text-gray-200"
-        } ${status !== "running" ? "cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-700/60" : "cursor-default"}`}
+            ? "border-ui-bad/30 bg-ui-bad/10 text-ui-bad"
+            : "border-ui-line bg-ui-panel text-ui-ink-2"
+        } ${
+          status !== "running"
+            ? isError
+              ? "cursor-pointer hover:bg-ui-bad/15"
+              : "cursor-pointer hover:bg-ui-hover hover:text-ui-ink"
+            : "cursor-default"
+        }`}
       >
         <Icon className={iconClass} />
         <span>{labelText}</span>
@@ -83,21 +89,21 @@ export const ToolCallBadge = ({
       </button>
 
       {expanded && status !== "running" && (
-        <div className="mt-2 rounded-md border border-gray-200 bg-gray-50 p-3 text-xs dark:border-gray-800 dark:bg-gray-900/60">
+        <div className="mt-2 rounded-lg border border-ui-line bg-ui-panel p-3 text-xs">
           <div className="mb-2">
-            <p className="mb-1 font-semibold text-gray-600 dark:text-gray-400">
+            <p className="mb-1 font-semibold text-ui-ink-3">
               Arguments
             </p>
-            <pre className="thin-scrollbar max-h-40 overflow-auto rounded bg-white p-2 font-mono text-[11px] text-gray-800 dark:bg-gray-950 dark:text-gray-200">
+            <pre className="thin-scrollbar max-h-40 overflow-auto rounded-md border border-ui-line bg-ui-sunken p-2.5 font-mono text-xs leading-relaxed text-ui-ink">
               {formatJson(argumentsJson) || "(none)"}
             </pre>
           </div>
           {result !== undefined && (
             <div>
-              <p className="mb-1 font-semibold text-gray-600 dark:text-gray-400">
+              <p className="mb-1 font-semibold text-ui-ink-3">
                 {isError ? "Error" : "Result"}
               </p>
-              <pre className="thin-scrollbar max-h-60 overflow-auto rounded bg-white p-2 font-mono text-[11px] text-gray-800 dark:bg-gray-950 dark:text-gray-200">
+              <pre className="thin-scrollbar max-h-60 overflow-auto rounded-md border border-ui-line bg-ui-sunken p-2.5 font-mono text-xs leading-relaxed text-ui-ink">
                 {JSON.stringify(result, null, 2)}
               </pre>
             </div>

@@ -36,7 +36,7 @@ const navItems: NavItem[] = [
   { icon: Library, label: "Library", route: "/library" },
   { icon: Code2, label: "Editor", route: "/script-editor" },
   { icon: FileClock, label: "Execution Logs", route: "/execution-logs" },
-  { icon: AutobotIcon, label: "Autobot", route: "/ai/autobot" },
+  { icon: AutobotIcon, label: "Autobot", route: "/agent/autobot" },
   { icon: BarChart3, label: "Agent Dashboard", route: "/agent/dashboard" },
 ];
 
@@ -91,7 +91,7 @@ export const DashboardSidebar = () => {
       <div className="mt-4 mb-2 px-2 flex flex-col gap-2">
         <Button
           onClick={() => navigate("/workflow/new")}
-          className="w-full bg-gray-800 hover:bg-gray-800/90 text-primary-foreground"
+          className="w-full bg-gray-800 hover:bg-gray-800/90 text-gray-100"
         >
           <Plus className="w-4 h-4 mr-2" />
           New Workflow

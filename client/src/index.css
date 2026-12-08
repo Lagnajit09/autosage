@@ -106,7 +106,79 @@
     --sidebar-border: var(--light-sidebar-border);
     --sidebar-ring: var(--light-sidebar-ring);
   }
+  /* ── Autosage UI tokens ───────────────────────────────────────────────
+   * One neutral scale with a faint violet tint + the brand purple, defined
+   * per theme as RGB triplets so Tailwind opacity works (`bg-ui-accent/10`).
+   * Used as `ui-*` colors (tailwind.config.ts). Roles, not shades:
+   *   canvas  page background        panel   cards, chat column
+   *   raised  popovers, menus, hover-lifted surfaces
+   *   sunken  inputs, code wells     hover   row / button hover fill
+   *   line / line-strong  borders    ink / ink-2 / ink-3  text, by emphasis
+   *   accent / accent-soft / accent-ink / on-accent  brand purple roles
+   *   ok / warn / bad  status (always with an icon or label, never alone)
+   */
+  :root {
+    --ui-canvas: 246 246 248;
+    --ui-panel: 255 255 255;
+    --ui-raised: 255 255 255;
+    --ui-sunken: 243 243 246;
+    --ui-hover: 238 238 243;
+    --ui-line: 228 228 234;
+    --ui-line-strong: 208 208 217;
+    --ui-ink: 22 22 29;
+    --ui-ink-2: 76 76 90;
+    --ui-ink-3: 110 110 124;
+    --ui-accent: 116 41 167;
+    --ui-accent-soft: 244 237 251;
+    --ui-accent-ink: 91 31 134;
+    --ui-on-accent: 255 255 255;
+    --ui-ok: 21 128 61;
+    --ui-warn: 180 83 9;
+    --ui-bad: 200 35 35;
+  }
+
   .dark {
+    --ui-canvas: 14 14 17;
+    --ui-panel: 22 22 27;
+    --ui-raised: 30 30 37;
+    --ui-sunken: 18 18 22;
+    --ui-hover: 37 37 45;
+    --ui-line: 40 40 49;
+    --ui-line-strong: 58 58 70;
+    --ui-ink: 236 236 241;
+    --ui-ink-2: 170 170 183;
+    --ui-ink-3: 132 132 146;
+    --ui-accent: 196 158 240;
+    --ui-accent-soft: 42 32 56;
+    --ui-accent-ink: 221 199 248;
+    --ui-on-accent: 24 14 36;
+    --ui-ok: 74 222 128;
+    --ui-warn: 251 191 36;
+    --ui-bad: 248 113 113;
+
+    /* shadcn primitives (Dialog, Select, Popover, Tooltip, Tabs, Card…)
+     * had no dark values, so they stayed white in dark mode and every
+     * caller patched them with `dark:` grays. Same roles as above. */
+    --background: 240 10% 6%;
+    --foreground: 240 14% 93%;
+    --card: 240 10% 10%;
+    --card-foreground: 240 14% 93%;
+    --popover: 240 10% 13%;
+    --popover-foreground: 240 14% 93%;
+    --primary: 240 14% 93%;
+    --primary-foreground: 240 10% 8%;
+    --secondary: 240 9% 16%;
+    --secondary-foreground: 240 14% 93%;
+    --muted: 240 9% 14%;
+    --muted-foreground: 240 7% 64%;
+    --accent: 240 9% 16%;
+    --accent-foreground: 240 14% 93%;
+    --destructive: 0 72% 51%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 240 10% 17%;
+    --input: 240 10% 20%;
+    --ring: 270 72% 78%;
+
     --sidebar-background: 240 5.9% 10%;
     --sidebar-foreground: 240 4.8% 95.9%;
     --sidebar-primary: 224.3 76.3% 48%;

@@ -91,12 +91,12 @@ export const PreviewCard = ({
   const secretCount = needsParams.filter((p) => p.is_secret).length;
 
   return (
-    <div className="my-1 w-full max-w-xl overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm dark:border-gray-800 dark:bg-gray-900/60">
+    <div className="my-1 w-full max-w-xl overflow-hidden rounded-lg border border-ui-line bg-ui-panel shadow-sm">
       {/* Header */}
-      <div className="flex items-center justify-between gap-3 border-b border-gray-100 px-3.5 py-2.5 dark:border-gray-800">
+      <div className="flex items-center justify-between gap-3 border-b border-ui-line px-3.5 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
-          <ClipboardCheck className="h-4 w-4 shrink-0 text-purple-500" />
-          <span className="truncate text-sm font-semibold text-gray-900 dark:text-gray-100">
+          <ClipboardCheck className="h-4 w-4 shrink-0 text-ui-accent" />
+          <span className="truncate text-sm font-semibold text-ui-ink">
             Run preview · {name}
           </span>
         </div>
@@ -104,8 +104,8 @@ export const PreviewCard = ({
           className={cn(
             "shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-semibold",
             ready
-              ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-300"
-              : "border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-300",
+              ? "border-ui-ok/30 bg-ui-ok/10 text-ui-ok"
+              : "border-ui-warn/30 bg-ui-warn/10 text-ui-warn",
           )}
         >
           {ready ? "Ready" : "Needs attention"}
@@ -114,7 +114,7 @@ export const PreviewCard = ({
 
       <div className="space-y-3 px-3.5 py-3">
         {typeof r.node_count === "number" && (
-          <p className="flex items-center gap-1.5 text-xs text-gray-500 dark:text-gray-400">
+          <p className="flex items-center gap-1.5 text-xs text-ui-ink-3">
             <Workflow className="h-3.5 w-3.5" />
             {r.node_count} node{r.node_count === 1 ? "" : "s"}
             {targets.length > 0 && ` · ${targets.length} script step${targets.length === 1 ? "" : "s"}`}
@@ -126,17 +126,17 @@ export const PreviewCard = ({
             {targets.map((t, i) => (
               <div
                 key={i}
-                className="flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50/70 px-2.5 py-1.5 text-xs dark:border-gray-800 dark:bg-gray-900/40"
+                className="flex items-center gap-2 rounded-md border border-ui-line bg-ui-sunken px-2.5 py-1.5 text-xs"
               >
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-400" />
-                <span className="min-w-0 flex-1 truncate font-medium text-gray-700 dark:text-gray-200">
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ui-accent/70" />
+                <span className="min-w-0 flex-1 truncate font-medium text-ui-ink">
                   {t.node_label || "Script step"}
                 </span>
                 {t.script_type && (
-                  <span className="shrink-0 text-[11px] text-gray-400">{t.script_type}</span>
+                  <span className="shrink-0 text-[11px] text-ui-ink-3">{t.script_type}</span>
                 )}
                 {t.has_vault_binding && (
-                  <span className="shrink-0 rounded bg-emerald-100 px-1 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400">
+                  <span className="shrink-0 rounded-full border border-ui-ok/30 bg-ui-ok/10 px-1.5 py-0.5 text-[10px] font-medium text-ui-ok">
                     server
                   </span>
                 )}
@@ -147,7 +147,7 @@ export const PreviewCard = ({
 
         {r.inputs_preview && Object.keys(r.inputs_preview).length > 0 && (
           <div>
-            <p className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">
+            <p className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-ui-ink-3">
               <ListTree className="h-3.5 w-3.5" /> Inputs
             </p>
             <ParamGrid values={r.inputs_preview} />
@@ -160,9 +160,9 @@ export const PreviewCard = ({
             {blocking.map((b, i) => (
               <div
                 key={i}
-                className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200"
+                className="flex items-start gap-2 rounded-md border border-ui-warn/30 bg-ui-warn/10 px-3 py-2 text-xs text-ui-ink"
               >
-                <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ui-warn" />
                 <span className="break-words">{b}</span>
               </div>
             ))}
@@ -177,7 +177,7 @@ export const PreviewCard = ({
               <button
                 type="button"
                 onClick={() => navigate(`/workflow/${workflowId}`)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-600 transition-colors hover:border-purple-300 hover:text-purple-700 dark:border-gray-700 dark:bg-gray-800/60 dark:text-gray-300 dark:hover:border-purple-700 dark:hover:text-purple-300"
+                className="inline-flex items-center gap-1.5 rounded-md border border-ui-line bg-ui-panel px-2.5 py-1 text-xs font-medium text-ui-ink-2 transition-colors hover:border-ui-accent/30 hover:bg-ui-accent-soft hover:text-ui-accent-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40"
               >
                 Open in builder
                 <ArrowUpRight className="h-3.5 w-3.5" />
@@ -190,8 +190,8 @@ export const PreviewCard = ({
         {ready && (
           <div className="space-y-2">
             {paramCount > 0 && (
-              <p className="flex items-center gap-1.5 text-[11px] text-gray-500 dark:text-gray-400">
-                <ShieldCheck className="h-3.5 w-3.5 text-purple-500" />
+              <p className="flex items-center gap-1.5 text-[11px] text-ui-ink-3">
+                <ShieldCheck className="h-3.5 w-3.5 text-ui-accent" />
                 Running opens a secure form to confirm {paramCount} parameter
                 {paramCount === 1 ? "" : "s"}
                 {secretCount > 0
@@ -202,7 +202,7 @@ export const PreviewCard = ({
             <button
               type="button"
               onClick={() => seedPrompt(`Yes, run "${name}" now.`)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-purple-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-purple-700"
+              className="inline-flex items-center gap-1.5 rounded-md bg-ui-accent px-3 py-1.5 text-xs font-semibold text-ui-on-accent transition-colors hover:bg-ui-accent/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-accent/40 focus-visible:ring-offset-1 focus-visible:ring-offset-ui-panel"
             >
               <Play className="h-3.5 w-3.5" />
               Run it now

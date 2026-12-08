@@ -643,7 +643,7 @@ const AssistantBubble = ({
               const isInline = !match;
               return isInline ? (
                 <code
-                  className="px-1 py-0.5 text-purple-700 dark:text-purple-300/80 bg-gray-200/60 dark:bg-gray-700/60 rounded text-[11px] font-mono"
+                  className="mx-px rounded-md border border-ui-line bg-ui-sunken px-[0.4em] py-[0.1em] font-mono text-[0.92em] font-normal text-ui-accent-ink [overflow-wrap:anywhere] before:content-none after:content-none"
                   {...rest}
                 >
                   {children}
