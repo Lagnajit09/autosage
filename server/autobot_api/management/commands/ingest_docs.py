@@ -46,6 +46,7 @@ _CHUNK_OVERLAP_CHARS = 200
 
 _FENCE_RE = re.compile(r'^\s*(```|~~~)')
 _HEADING_RE = re.compile(r'^(#{1,6})\s+(.+?)\s*#*\s*$')
+_HEADING_ID_RE = re.compile(r'\s*\{#[\w-]+\}\s*$')
 _IMPORT_EXPORT_RE = re.compile(r'^\s*(import|export)\s')
 _ADMONITION_RE = re.compile(r'^\s*:::')          # :::tip / :::note / closing :::
 _HTML_COMMENT_RE = re.compile(r'<!--.*?-->', re.DOTALL)
@@ -161,7 +162,8 @@ def chunk_markdown(body: str, page_title: str) -> list[tuple[str, str]]:
         m = None if in_code else _HEADING_RE.match(line)
         if m:
             level = len(m.group(1))
-            text = m.group(2).strip()
+            # Drop a Docusaurus explicit anchor ("Title {#id}") from the name.
+            text = _HEADING_ID_RE.sub('', m.group(2)).strip()
             if level <= 2:
                 flush()
                 h2, h3 = text, None
@@ -194,6 +196,20 @@ def resolve_url(source: str, rel_path: str, meta: dict) -> str:
         rel = re.sub(r'/(index|README)$', '', rel, flags=re.IGNORECASE)
         url = f'{base}/{rel}' if rel else base
     return re.sub(r'/{2,}', '/', url).rstrip('/') or base
+
+
+def embedding_text(row: dict) -> str:
+    """What gets embedded for a chunk: its breadcrumb, then its text.
+
+    A section's text often never names its topic — "One task per chat"
+    under *Tokens & Efficient Use* doesn't say "token" — so content-only
+    vectors lose to pages that merely repeat the word (e.g. *access tokens*).
+    Prefixing the page › section path puts every chunk in its page's topic.
+    Only the vector changes: `content` (what search returns and the model
+    quotes) stays the bare section text.
+    """
+    heading = (row.get('heading_path') or '').strip()
+    return f"{heading}\n\n{row['content']}" if heading else row['content']
 
 
 def _iter_markdown_files(root: str):
@@ -298,7 +314,7 @@ class Command(BaseCommand):
                     DocChunk.objects.filter(source=source).delete()
                 continue
 
-            vectors = embeddings.embed_passages([r['content'] for r in rows])
+            vectors = embeddings.embed_passages([embedding_text(r) for r in rows])
             objs = [
                 DocChunk(embedding=vectors[i], **rows[i])
                 for i in range(len(rows))

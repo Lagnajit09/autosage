@@ -422,6 +422,35 @@ class DashboardActivityTests(SimpleTestCase):
         self.assertEqual((bucket['messages'], bucket['avg_tokens_per_message']), (2, 500))
 
 
+# ── Docs ingestion: what gets embedded ───────────────────────────────────────
+
+class IngestEmbeddingTextTests(SimpleTestCase):
+    def test_chunks_are_embedded_with_their_page_and_section(self):
+        from .management.commands.ingest_docs import chunk_markdown, embedding_text
+
+        body = "## Habits\n\n### One task per chat\n\nStart a new chat for a new topic."
+        [(heading, content)] = chunk_markdown(body, "Tokens & Efficient Use")
+        row = {'heading_path': heading, 'content': content}
+        self.assertEqual(
+            embedding_text(row),
+            "Tokens & Efficient Use › Habits › One task per chat\n\n"
+            "Start a new chat for a new topic.",
+        )
+        # Stored/returned text stays the bare section.
+        self.assertEqual(content, "Start a new chat for a new topic.")
+
+    def test_explicit_heading_anchors_are_not_part_of_the_name(self):
+        from .management.commands.ingest_docs import chunk_markdown
+
+        [(heading, _)] = chunk_markdown("## Only what it needs {#only-what}\n\ntext", "Tokens")
+        self.assertEqual(heading, "Tokens › Only what it needs")
+
+    def test_without_a_heading_the_content_is_embedded_as_is(self):
+        from .management.commands.ingest_docs import embedding_text
+
+        self.assertEqual(embedding_text({'heading_path': '', 'content': 'x'}), 'x')
+
+
 # ── Messages after a given message ───────────────────────────────────────────
 
 class MessagesAfterTests(SimpleTestCase):
